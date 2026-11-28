@@ -9,23 +9,11 @@
 #include <netdb.h>
 #include <signal.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include "cliente.h"
-
-/* Convierte el puerto y valida el rango 1-65535 */
-static int puerto_valido(const char *texto) {
-    char *fin;
-    long valor;
-
-    errno = 0;
-    valor = strtol(texto, &fin, 10);
-
-    return errno == 0 && *texto != '\0' && *fin == '\0' && valor >= 1 && valor <= 65535;
-}
 
 /* Resuelve el host y se conecta al primero de sus resultados que funcione.
  * Devuelve el descriptor conectado o -1 si no pudo. */
@@ -47,6 +35,9 @@ static int conectar(const char *host, const char *puerto) {
         return -1;
     }
 
+    /* getaddrinfo() puede devolver VARIAS direcciones para un mismo nombre.
+     * Se prueban en orden hasta que una conecte; por eso socket()+connect()
+     * están dentro del lazo y no se intenta una sola vez. */
     for (p = resultado; p != NULL; p = p->ai_next) {
         fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (fd == -1) {
@@ -58,6 +49,9 @@ static int conectar(const char *host, const char *puerto) {
         if (connect(fd, p->ai_addr, p->ai_addrlen) == 0)
             break;
 
+        /* ECONNREFUSED significa que la máquina existe pero NADIE escucha en
+         * ese puerto (el servidor no está arriba o se usa otro puerto). Se
+         * distingue de un error de red para dar un mensaje útil al usuario. */
         if (errno == ECONNREFUSED)
             fprintf(stderr, "El servidor no está en ejecución.\n");
         else
@@ -102,7 +96,10 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "Falta el host del servidor.\n");
         return 1;
     }
-    if (!puerto_valido(puerto)) {
+    /* parsear_puerto() está en comun.h y es el MISMO validador que usa el
+     * servidor. El cliente solo necesita saber si es válido: el valor entero
+     * se descarta porque getaddrinfo() recibe el puerto como cadena. */
+    if (parsear_puerto(puerto) == -1) {
         fprintf(stderr, "Puerto inválido: '%s'.\n", puerto);
         return 1;
     }
@@ -134,6 +131,10 @@ int main(int argc, char *argv[]) {
         if (sol.tipo == TERMINAR)
             break;
 
+        /* Se compara con < 0 y no con != 1 a propósito: recibir_respuesta()
+         * devuelve 0 cuando el servidor envió ERROR (no pudo leer el CSV).
+         * Eso es recuperable y NO cierra la conexión, así que se vuelve al
+         * menú; solo -1 (conexión perdida) obliga a terminar el cliente. */
         if (recibir_respuesta(fd) < 0) {
             cerrar(fd);
             return 1;

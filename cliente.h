@@ -61,7 +61,9 @@ static inline void leer_criterios(struct solicitud *sol)
     leer_texto("Código de municipio (ej. 11001 = Bogotá): ", sol->municipio, MAX_CAMPO);
 }
 
-/* Arma la solicitud con lo que elija el usuario */
+/* Devuelve una solicitud COMPLETA y lista para enviar. Se inicializa a cero
+ * para que, cuando el usuario elige TERMINAR, los criterios queden vacíos y
+ * no viaje basura del stack dentro de la struct de 52 bytes. */
 static inline struct solicitud leer_solicitud(void)
 {
     struct solicitud sol = { 0 };
@@ -83,7 +85,10 @@ static const struct {
     { 12, "Tasa efectiva %" }, { 14, "Monto" },                 { 15, "Créditos" },
 };
 
-/* Imprime los campos más relevantes de una línea del CSV */
+/* Muestra solo 9 de las 23 columnas: las que identifican al registro y
+ * permiten comprobar la búsqueda (entidad, fecha, municipio, producto, tasa,
+ * monto...). Imprimir la línea CSV cruda sería ilegible por las comillas y
+ * las comas internas, así que se extraen con campo() campo por campo. */
 static inline void imprimir_registro(int numero, const char *linea)
 {
     char valor[128];
@@ -96,7 +101,10 @@ static inline void imprimir_registro(int numero, const char *linea)
     }
 }
 
-/* Resumen final de la consulta */
+/* Cierra la consulta distinguiendo DOS cifras que no siempre coinciden:
+ * `total` es TODAS las coincidencias del CSV y `mostrados` solo las
+ * MAX_RESULTADOS que el servidor envió. Con total 0 se informa de forma
+ * explícita, que es un requisito de la práctica. */
 static inline void imprimir_fin(long total, int mostrados)
 {
     if (total == 0)

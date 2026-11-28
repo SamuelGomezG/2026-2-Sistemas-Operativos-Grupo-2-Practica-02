@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -28,10 +29,15 @@
 #define COL_FECHA 4
 #define COL_MUNICIPIO 22
 
-/* Tipos de solicitud */
+/* Una solicitud es o bien una CONSULTA con criterios o bien la orden de
+ * TERMINAR la conexión. Ambas caben en el MISMO mensaje y se distinguen por
+ * `tipo`: así el servidor nunca necesita esperar un segundo recv() para saber
+ * qué quiere el cliente. */
 enum { CONSULTA, TERMINAR };
 
-/* Solicitud del cliente. Un criterio vacío ("") significa "cualquiera". */
+/* Los tres criterios viajan juntos en un único mensaje de tamaño fijo: el
+ * servidor no tiene que marcar dónde acaba cada parámetro ni coordinar varias
+ * lecturas. Un criterio vacío ("") significa "cualquiera" y no se filtra. */
 struct solicitud {
     int tipo;
     char entidad[MAX_CAMPO];
@@ -65,6 +71,27 @@ _Static_assert(sizeof(struct respuesta) == 528, "struct respuesta debe medir 528
 
 /* ---------- Utilidades ---------- */
 
+/* Valida un puerto escrito como texto y lo devuelve como entero (1..65535),
+ * o -1 si la cadena está vacía, tiene caracteres sobrantes, desborda o cae
+ * fuera de rango. -1 es un centinela inequívoco: ningún puerto válido es
+ * negativo. Es la ÚNICA regla de validación del proyecto y vive aquí porque
+ * cliente y servidor deben aceptar exactamente los mismos valores: si cada
+ * uno validara distinto, el htons()/bind() de un lado y el getaddrinfo() del
+ * otro podrían no coincidir. El cliente solo necesita comprobar, por eso
+ * descarta el valor devuelto. */
+static inline int parsear_puerto(const char *texto) {
+    char *fin;
+    long valor;
+
+    errno = 0;
+    valor = strtol(texto, &fin, 10);
+
+    if (errno != 0 || *texto == '\0' || *fin != '\0' || valor < 1 || valor > 65535)
+        return -1;
+
+    return (int)valor;
+}
+
 /* Copia en `salida` el campo número `n` de una línea CSV. Las comas que
  * están dentro de comillas (ej. "500,000,000") no separan campos. */
 static inline void campo(const char *linea, int n, char *salida, size_t tam) {
@@ -94,8 +121,13 @@ static inline void campo(const char *linea, int n, char *salida, size_t tam) {
 }
 
 /* Envía exactamente `n` bytes. TCP es un flujo de bytes: send() puede
- * aceptar solo una parte, así que se repite hasta completar el mensaje.
- * Devuelve 1 si envió todo y -1 si hubo error. */
+ * aceptar solo una parte si el buffer de envío se llena, así que se repite
+ * hasta completar el mensaje. Devuelve 1 si envió todo y -1 si hubo error.
+ *
+ * En la FIFO de la práctica 1 este bucle NO hacía falta en el emisor: un
+ * write() de 528 B es menor que PIPE_BUF (4096 B) y el kernel garantiza que
+ * es atómico. TCP no ofrece esa garantía, por eso aquí envío Y recepción
+ * usan bucles. Es la diferencia esencial entre un pipe y un socket TCP. */
 static inline int enviar_todo(int fd, const void *buf, size_t n) {
     size_t enviados = 0;
 

@@ -21,8 +21,13 @@ static void manejar_senal(int senal) {
 }
 
 /* SIGINT (Ctrl+C) y SIGTERM solo marcan la bandera, para que el hilo
- * principal cierre el socket de escucha y salga. No se usa SA_RESTART: así,
- * accept() y recv() bloqueados retornan con EINTR.
+ * principal cierre el socket de escucha y salga. No se usa SA_RESTART: así
+ * el accept() del principal, que es el único que espera conexiones, retorna
+ * con EINTR y el ciclo puede revisar `terminar`. Los hilos de atención NO
+ * deben recibir estas señales: nacen con SIGINT/SIGTERM bloqueadas porque la
+ * máscara se hereda en pthread_create() (ver servidor.c). Si un recv() ajeno
+ * recibiera el Ctrl+C, el accept() no despertaría y el servidor parecería
+ * colgado hasta el siguiente cliente.
  * SIGPIPE se ignora para que enviar a un cliente que ya cerró devuelva el
  * error EPIPE en vez de matar al proceso servidor. */
 static inline int instalar_senales(void) {
@@ -66,7 +71,18 @@ static inline int coincide(const char *linea, const struct solicitud *sol) {
  * `res->total` el número de coincidencias. Devuelve 0, o -1 si el archivo no
  * se pudo leer. Si llega una señal de terminación abandona el recorrido
  * (quien llama debe revisar `terminar`).
- * En memoria solo hay una línea a la vez (el buffer de getline). */
+ *
+ * Concurrencia: cada hilo llama aquí con su PROPIO `res` (variable
+ * automática en atender_cliente, no static) y abre su PROPIO fopen() por
+ * consulta. Cada fopen() crea en el kernel una descripción de archivo
+ * abierta independiente, con su propio offset: NO hay un cursor modificable
+ * compartido entre hilos, así que NO hace falta ningún mutex. coincide() y
+ * campo() solo usan variables locales, por eso son reentrantes. Compartir un
+ * único FILE* sí exigiría sincronización; abrir uno por hilo la evita.
+ *
+ * Memoria: el CSV nunca se carga completo. Solo hay una línea (el buffer de
+ * getline) y el buffer interno de 4 KiB de stdio; por eso VmRSS se mantiene
+ * en unos pocos MiB frente a los 512 MiB del archivo. */
 static inline int buscar(const char *ruta, const struct solicitud *sol,
                          struct resultado *res)
 {
@@ -115,6 +131,10 @@ static inline int responder(int fd, const struct resultado *res, int fallo) {
     struct respuesta resp;
     long mostrados;
 
+    /* Se limpia TODA la estructura, incluido el relleno (padding) que el
+     * compilador añade entre campos. Como la struct se envía tal cual por la
+     * red, esos bytes también viajan: sin este memset llegaría basura del
+     * stack y los dos extremos no verían exactamente el mismo mensaje. */
     memset(&resp, 0, sizeof resp);
 
     if (fallo) {
@@ -132,7 +152,9 @@ static inline int responder(int fd, const struct resultado *res, int fallo) {
             return 0;
     }
 
-    /* El FIN marca el final de la respuesta; la conexión sigue abierta */
+    /* El FIN marca el final de la respuesta; la conexión sigue abierta.
+     * Se limpia de nuevo para no reenviar la última línea en `linea` ni el
+     * total de la consulta anterior: así el FIN lleva solo tipo y total. */
     memset(&resp, 0, sizeof resp);
     resp.tipo = FIN;
     resp.total = res->total;

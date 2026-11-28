@@ -69,12 +69,15 @@ LDLIBS = -pthread
   Se enlaza también en el cliente de forma inocua.
 - No se usa `-lrt`: en esta práctica no hay `shm_open` ni semáforos POSIX.
 - No hay dependencias externas.
+- `parsear_puerto()` vive en `comun.h` y es el **único** validador: cliente y
+  servidor aceptan exactamente los mismos valores (1–65535), de modo que el
+  `htons()`/`bind()` de un lado y el `getaddrinfo()` del otro no pueden divergir.
 
 Organización del código:
 
 | Archivo | Contenido |
 |---|---|
-| `comun.h` | Constantes, estructuras del protocolo, `campo()`, `enviar_todo()`, `recibir_todo()` |
+| `comun.h` | Constantes y estructuras del protocolo, `campo()`, `enviar_todo()`, `recibir_todo()`, `cerrar()`, `parsear_puerto()` |
 | `servidor.h` | `coincide()`, `buscar()`, `responder()`, `instalar_senales()`, `terminar` |
 | `cliente.h` | Menú, lectura de criterios, impresión, `recibir_respuesta()` |
 | `servidor.c` | `main()`, socket de escucha, `accept()`, `atender_cliente()` |
@@ -279,11 +282,30 @@ ya cerró dispararía `SIGPIPE` y, con la acción por defecto, terminaría **tod
 proceso servidor**.
 
 `SIGINT` y `SIGTERM` solo ponen `terminar = 1`; no se usa `SA_RESTART`, para que
-`accept()` retorne con `EINTR` y el principal salga ordenadamente. Además, cada
-hilo de atención bloquea `SIGINT`/`SIGTERM` con `pthread_sigmask`: así la señal
-se atiende en el hilo principal y `accept()` despierta. Sin ese bloqueo, el
-kernel podría entregar la señal a un hilo dormido en `recv()` y el servidor no
-se detendría mientras hubiera clientes conectados.
+el `accept()` del **hilo principal** retorne con `EINTR` y el servidor salga
+ordenadamente.
+
+El matiz importante es **quién recibe la señal**. Una señal dirigida al proceso
+(`Ctrl+C`, `kill`) se entrega a **cualquier hilo que no la tenga bloqueada**, no
+necesariamente al principal. Si cayera en un hilo de atención dormido en
+`recv()`, el `accept()` no se interrumpiría y el servidor parecería colgado
+hasta el siguiente cliente. La máscara de señales **se hereda en
+`pthread_create()`**, por eso en `servidor.c` el principal hace:
+
+```c
+pthread_sigmask(SIG_BLOCK, &senales, NULL);
+pthread_create(&hilo, NULL, atender_cliente, datos);
+pthread_sigmask(SIG_UNBLOCK, &senales, NULL);
+```
+
+El hilo nace **ya** con `SIGINT`/`SIGTERM` bloqueadas y el principal las
+desbloquea enseguida para ser el único que pueda recibirlas mientras está en
+`accept()`. Si en cambio cada hilo las bloqueara al empezar
+`atender_cliente()`, quedaría una ventana entre su nacimiento y esa llamada en
+la que el `Ctrl+C` podría desviarse a su `recv()`. Este orden elimina la
+ventana sin añadir un hilo recolector, `sigwait()` ni un `shutdown()` desde el
+manejador. El desbloqueo se ejecuta antes de cualquier rama de error para no
+dejar al principal sin señales.
 
 ## 7. Desconexiones y errores
 
@@ -348,6 +370,7 @@ en la sección 9.3 y no se presenta como si se hubiera hecho.
 | T10 | Reconexión tras desconexión | Nueva conexión aceptada y consulta respondida |
 | T11 | 20 ciclos conectar → consultar → terminar | fds = 4 y hilos = 1 al inicio y al final; `VmRSS` ≈ 1,8 MB |
 | T12 | Observación con herramientas | `ps`, `ps -L`, `ss`, `lsof`, `/proc` y `strace` (sección 9) |
+| T13 | `Ctrl+C` con un cliente conectado pero inactivo | `NLWP = 2` antes de la señal; el servidor salió de inmediato con `rc = 0` y registró «Servidor terminado.». Es la regresión del orden de bloqueo de señales de la sección 6: sin él, `accept()` no recibiría `EINTR` y el servidor quedaría esperando al siguiente cliente |
 
 También se comprobó:
 
@@ -623,8 +646,14 @@ modificar todo el código; la sustentación es individual.
   `malloc`), `static struct resultado` (se usa automática) y un `FILE*` global
   con cursor compartido (cada hilo abre su propio archivo). Por eso no hay
   mutex.
-- **Señales**: los hilos de atención bloquean `SIGINT`/`SIGTERM` para que el
-  principal reciba la señal y `accept()` retorne con `EINTR`.
+- **Señales y herencia de la máscara**: una señal de proceso va a cualquier
+  hilo que no la bloquee, no siempre al principal. La máscara se hereda en
+  `pthread_create()`, así que el principal bloquea `SIGINT`/`SIGTERM` **antes**
+  de crear el hilo y las desbloquea después: el hilo nace bloqueado, el
+  principal recibe la señal y su `accept()` retorna con `EINTR` (no se usa
+  `SA_RESTART`). Bloquearlas dentro del hilo dejaría una ventana; este orden
+  la elimina. Los `recv()` de los hilos de atención **no** reciben `EINTR` por
+  `Ctrl+C`: están bloqueados a propósito.
 
 ### Conexiones, errores y recursos
 
@@ -672,6 +701,9 @@ modificar todo el código; la sustentación es individual.
 | ¿Qué significa `recv() == 0`? | El otro extremo cerró la conexión (FIN ordenado). |
 | ¿Cómo distingue las tres desconexiones? | Normal: `TERMINAR`; remota: `recv()==0`; inesperada: `-1` con `ECONNRESET`/`EPIPE`. |
 | ¿Qué pasaría sin ignorar `SIGPIPE`? | Un `send` a un cliente caído terminaría todo el proceso servidor. |
+| ¿Por qué se bloquean las señales **antes** de `pthread_create()` y no dentro del hilo? | Porque la máscara se hereda en el momento de crear el hilo. Si el hilo las bloqueara al empezar a ejecutarse, existiría una ventana en la que un `Ctrl+C` caería en su `recv()`; el `accept()` del principal no recibiría `EINTR` y el servidor parecería colgado hasta el siguiente cliente. |
+| ¿Un `Ctrl+C` interrumpe el `recv()` de los hilos de atención? | No: nacen con `SIGINT`/`SIGTERM` bloqueadas. Solo el `accept()` del principal retorna con `EINTR`; los demás hilos terminan cuando el proceso sale. |
+| ¿Por qué el validador de puerto está en `comun.h`? | Es la única regla para ambos extremos: si cliente y servidor aceptaran puertos distintos, `bind()`/`htons()` y `getaddrinfo()`/`connect()` no coincidirían. |
 | ¿Por qué no hay mutex en el CSV? | Cada hilo hace su propio `fopen`: el kernel le da un offset independiente; el archivo es de solo lectura. |
 | ¿Por qué `detach` y no `join`? | `join` en el ciclo de `accept()` bloquearía la aceptación; `detach` deja que el kernel libere el hilo. |
 | ¿Qué se comparte y qué es privado? | Comparten CSV de solo lectura, constantes, `ruta` y `terminar`; cada hilo tiene su fd, `res`, `FILE*` y pila. |
