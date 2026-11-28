@@ -63,7 +63,7 @@ static int conectar(const char *host, const char *puerto) {
         else
             perror("connect");
 
-        close(fd);
+        cerrar(fd);
         fd = -1;
     }
 
@@ -127,7 +127,7 @@ int main(int argc, char *argv[]) {
 
         if (enviar_todo(fd, &sol, sizeof sol) != 1) {
             fprintf(stderr, "No se pudo enviar la solicitud (¿servidor ausente?).\n");
-            close(fd);
+            cerrar(fd);
             return 1;
         }
 
@@ -135,12 +135,12 @@ int main(int argc, char *argv[]) {
             break;
 
         if (recibir_respuesta(fd) < 0) {
-            close(fd);
+            cerrar(fd);
             return 1;
         }
     }
 
-    close(fd);
+    cerrar(fd);
     printf("Conexión terminada.\n");
     return 0;
 }

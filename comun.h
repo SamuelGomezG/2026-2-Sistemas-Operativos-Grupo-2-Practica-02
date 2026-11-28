@@ -118,6 +118,14 @@ static inline int enviar_todo(int fd, const void *buf, size_t n) {
     return 1;
 }
 
+/* Cierra un descriptor e informa si falla. No se reintenta close() tras
+ * EINTR: en Linux el estado del descriptor queda indefinido y reintentar
+ * podría cerrar un descriptor reutilizado por otro hilo. */
+static inline void cerrar(int fd) {
+    if (close(fd) == -1)
+        perror("close");
+}
+
 /* Recibe exactamente `n` bytes, porque recv() puede entregar menos de los
  * pedidos. Devuelve 1 si completó el mensaje, 0 si el otro extremo cerró la
  * conexión y -1 si hubo error. */

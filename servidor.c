@@ -81,7 +81,7 @@ static void *atender_cliente(void *arg) {
             perror("recv");
     }
 
-    close(fd);
+    cerrar(fd);
     free(datos);
     return NULL;
 }
@@ -136,7 +136,7 @@ int main(int argc, char *argv[]) {
      * el kernel libere las conexiones en TIME_WAIT */
     if (setsockopt(fd_escucha, SOL_SOCKET, SO_REUSEADDR, &uno, sizeof uno) == -1) {
         perror("setsockopt");
-        close(fd_escucha);
+        cerrar(fd_escucha);
         return 1;
     }
 
@@ -150,14 +150,14 @@ int main(int argc, char *argv[]) {
 
     if (bind(fd_escucha, (struct sockaddr *)&direccion, sizeof direccion) == -1) {
         perror("bind");
-        close(fd_escucha);
+        cerrar(fd_escucha);
         return 1;
     }
 
     /* Cola de conexiones pendientes mientras el servidor las acepta */
     if (listen(fd_escucha, 16) == -1) {
         perror("listen");
-        close(fd_escucha);
+        cerrar(fd_escucha);
         return 1;
     }
 
@@ -179,10 +179,12 @@ int main(int argc, char *argv[]) {
             continue; /* un error de una conexión no detiene el servidor */
         }
 
+        printf("Cliente conectado (fd %d).\n", fd_cliente);
+
         struct datos_cliente *datos = malloc(sizeof *datos);
         if (datos == NULL) {
             perror("malloc");
-            close(fd_cliente);
+            cerrar(fd_cliente);
             continue;
         }
         datos->fd = fd_cliente;
@@ -192,7 +194,7 @@ int main(int argc, char *argv[]) {
         int rc = pthread_create(&hilo, NULL, atender_cliente, datos);
         if (rc != 0) { /* pthread_create devuelve el código, no usa errno */
             fprintf(stderr, "pthread_create: %s\n", strerror(rc));
-            close(fd_cliente);
+            cerrar(fd_cliente);
             free(datos);
             continue;
         }
@@ -203,11 +205,9 @@ int main(int argc, char *argv[]) {
         rc = pthread_detach(hilo);
         if (rc != 0)
             fprintf(stderr, "pthread_detach: %s\n", strerror(rc));
-
-        printf("Cliente conectado (fd %d).\n", fd_cliente);
     }
 
-    close(fd_escucha);
+    cerrar(fd_escucha);
     printf("Servidor terminado.\n");
     return 0;
 }
