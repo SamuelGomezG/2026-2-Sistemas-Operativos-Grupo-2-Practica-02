@@ -35,6 +35,18 @@ static void *atender_cliente(void *arg) {
     struct solicitud sol;
     struct resultado res; /* automática: cada hilo tiene la suya en su pila */
     int r;
+    sigset_t bloqueadas;
+
+    /* Las señales de terminación se atienden en el hilo principal. Si no se
+     * bloquearan aquí, el kernel podría entregarlas a un hilo dormido en
+     * recv() y accept() no despertaría con EINTR: Ctrl+C no detendría el
+     * servidor mientras hubiera clientes conectados. */
+    sigemptyset(&bloqueadas);
+    sigaddset(&bloqueadas, SIGINT);
+    sigaddset(&bloqueadas, SIGTERM);
+    int rc = pthread_sigmask(SIG_BLOCK, &bloqueadas, NULL);
+    if (rc != 0)
+        fprintf(stderr, "pthread_sigmask: %s\n", strerror(rc));
 
     /* Cada vuelta atiende una consulta; recv() se bloquea mientras este
      * cliente no envía nada, sin consumir CPU ni afectar a los demás. */
