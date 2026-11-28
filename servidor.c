@@ -1,13 +1,14 @@
 /*
- * servidor.c - Servidor TCP que atiende consultas sobre el CSV.
+ * servidor.c - Servidor TCP concurrente que atiende consultas sobre el CSV.
  * Uso: ./servidor [puerto] [ruta_csv]
  *
- * En esta etapa el servidor atiende un cliente a la vez; la creación de un
- * hilo por cliente se añade en la etapa de concurrencia.
+ * El hilo principal solo acepta conexiones; cada cliente es atendido por un
+ * hilo independiente y desvinculado, de modo que accept() vuelve enseguida.
  */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,17 +18,28 @@
 
 #include "servidor.h"
 
+/* Datos que recibe cada hilo de atención. Se reserva con malloc() para que
+ * el siguiente accept() no sobrescriba el descriptor antes de que el hilo
+ * lo lea (pasar &fd_cliente sería una condición de carrera clásica). */
+struct datos_cliente {
+    int fd;
+    const char *ruta;
+};
+
 /* Atiende todas las consultas de una conexión hasta TERMINAR, EOF o error.
- * El descriptor lo cierra quien llama. */
-static void atender(int fd, const char *ruta) {
+ * El descriptor y los datos son propiedad de este hilo: al salir los libera. */
+static void *atender_cliente(void *arg) {
+    struct datos_cliente *datos = arg;
+    int fd = datos->fd;
+    const char *ruta = datos->ruta;
     struct solicitud sol;
-    struct resultado res;
+    struct resultado res; /* automática: cada hilo tiene la suya en su pila */
     int r;
 
-    /* Cada vuelta atiende una consulta; recv() se bloquea mientras el
-     * cliente no envía nada. */
+    /* Cada vuelta atiende una consulta; recv() se bloquea mientras este
+     * cliente no envía nada, sin consumir CPU ni afectar a los demás. */
     while ((r = recibir_todo(fd, &sol, sizeof sol)) == 1) {
-        if (sol.tipo == TERMINAR) {
+        if (sol.tipo == TERMINAR) { /* desconexión normal */
             printf("Orden de terminación recibida (fd %d).\n", fd);
             break;
         }
@@ -37,19 +49,29 @@ static void atender(int fd, const char *ruta) {
 
         int fallo = buscar(ruta, &sol, &res) == -1;
 
+        if (terminar) /* la búsqueda se interrumpió por una señal */
+            break;
+
         if (fallo)
             perror(ruta);
 
+        /* Si el envío falla, el cliente ya no está: termina solo este hilo */
         if (responder(fd, &res, fallo) != 1) {
             fprintf(stderr, "No se pudo enviar la respuesta (fd %d).\n", fd);
             break;
         }
     }
 
-    if (r == 0) /* recv() == 0: el cliente cerró la conexión */
+    if (r == 0) /* desconexión remota: el cliente hizo close() */
         printf("Cliente desconectado (fd %d).\n", fd);
-    else if (r == -1)
-        perror("recv");
+    else if (r == -1) { /* desconexión inesperada o error de red */
+        if (!terminar)
+            perror("recv");
+    }
+
+    close(fd);
+    free(datos);
+    return NULL;
 }
 
 /* Convierte el argumento de puerto y valida el rango 1-65535 */
@@ -145,9 +167,32 @@ int main(int argc, char *argv[]) {
             continue; /* un error de una conexión no detiene el servidor */
         }
 
+        struct datos_cliente *datos = malloc(sizeof *datos);
+        if (datos == NULL) {
+            perror("malloc");
+            close(fd_cliente);
+            continue;
+        }
+        datos->fd = fd_cliente;
+        datos->ruta = ruta;
+
+        pthread_t hilo;
+        int rc = pthread_create(&hilo, NULL, atender_cliente, datos);
+        if (rc != 0) { /* pthread_create devuelve el código, no usa errno */
+            fprintf(stderr, "pthread_create: %s\n", strerror(rc));
+            close(fd_cliente);
+            free(datos);
+            continue;
+        }
+
+        /* detach: el kernel libera pila y estado al terminar el hilo, y el
+         * principal no necesita guardar pthread_t ni hacer join. Hacer join
+         * aquí bloquearía accept() y un cliente lento frenaría a los demás. */
+        rc = pthread_detach(hilo);
+        if (rc != 0)
+            fprintf(stderr, "pthread_detach: %s\n", strerror(rc));
+
         printf("Cliente conectado (fd %d).\n", fd_cliente);
-        atender(fd_cliente, ruta);
-        close(fd_cliente);
     }
 
     close(fd_escucha);
