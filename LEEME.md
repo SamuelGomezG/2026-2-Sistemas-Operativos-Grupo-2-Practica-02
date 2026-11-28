@@ -5,7 +5,7 @@ atiende consultas sobre un CSV y varios procesos `cliente` se conectan por TCP.
 El servidor crea un hilo POSIX por cada cliente, de modo que puede atender a
 varios a la vez y seguir aceptando conexiones nuevas.
 
-Integrantes: _(completar)_
+Integrantes: Samuel Gómez Guio, Maikol Andres Ovalle Roa, Leiner Esteban Reyes Agudelo
 
 ## 1. Dataset
 
