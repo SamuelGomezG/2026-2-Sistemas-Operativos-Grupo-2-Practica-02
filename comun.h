@@ -1,0 +1,147 @@
+/*
+ * comun.h - Definiciones compartidas por el cliente y el servidor TCP:
+ * formato de los mensajes (protocolo), criterios de búsqueda y utilidades
+ * que garantizan el envío y la recepción completos sobre un flujo de bytes.
+ */
+#ifndef COMUN_H
+#define COMUN_H
+
+#include <errno.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+/* Archivo CSV por defecto. datos.csv es un enlace al dataset de práctica 1;
+ * el servidor también acepta otra ruta como argumento. */
+#define RUTA_CSV "datos.csv"
+
+/* Puerto TCP por defecto; ambos programas permiten cambiarlo por argumento */
+#define PUERTO_DEFAULT 5000
+
+#define MAX_LINEA 512     /* la línea más larga del CSV mide 456 bytes */
+#define MAX_RESULTADOS 20 /* registros que se devuelven por consulta */
+#define MAX_CAMPO 16      /* tamaño de cada criterio de búsqueda */
+
+/* Columnas del CSV usadas como criterios de búsqueda (empiezan en 0) */
+#define COL_ENTIDAD 2
+#define COL_FECHA 4
+#define COL_MUNICIPIO 22
+
+/* Tipos de solicitud */
+enum { CONSULTA, TERMINAR };
+
+/* Solicitud del cliente. Un criterio vacío ("") significa "cualquiera". */
+struct solicitud {
+    int tipo;
+    char entidad[MAX_CAMPO];
+    char fecha[MAX_CAMPO];
+    char municipio[MAX_CAMPO];
+};
+
+/* Resultado de una búsqueda en el CSV: cuántos registros coincidieron en
+ * total y una copia de los primeros MAX_RESULTADOS. */
+struct resultado {
+    long total;
+    char lineas[MAX_RESULTADOS][MAX_LINEA];
+};
+
+/* Por cada consulta el servidor envía de 0 a MAX_RESULTADOS mensajes
+ * REGISTRO seguidos de un FIN (o un único ERROR si no pudo leer el CSV). */
+enum { REGISTRO, FIN, ERROR };
+
+/* Mensaje de respuesta. Su tamaño fijo es lo que delimita cada mensaje:
+ * el receptor siempre consume exactamente sizeof(struct respuesta) bytes. */
+struct respuesta {
+    int tipo;
+    long total;            /* solo en FIN: total de registros coincidentes */
+    char linea[MAX_LINEA]; /* solo en REGISTRO: línea del CSV */
+};
+
+/* El protocolo envía las estructuras tal cual, sin serializar. Estos dos
+ * chequeos fallan al compilar si se usara una ABI con otro alineamiento. */
+_Static_assert(sizeof(struct solicitud) == 52, "struct solicitud debe medir 52 bytes");
+_Static_assert(sizeof(struct respuesta) == 528, "struct respuesta debe medir 528 bytes");
+
+/* ---------- Utilidades ---------- */
+
+/* Copia en `salida` el campo número `n` de una línea CSV. Las comas que
+ * están dentro de comillas (ej. "500,000,000") no separan campos. */
+static inline void campo(const char *linea, int n, char *salida, size_t tam) {
+    int en_comillas = 0;
+    int columna = 0; // columna en la que estamos parados (la primera es 0)
+    size_t j = 0;
+
+    /* Recorre los caracteres de UNA sola línea de izquierda a derecha,
+     * hasta su salto de línea o su final. Solo se copian los
+     * caracteres que caen dentro de la columna pedida (`columna == n`). */
+    for (const char *p = linea; *p && *p != '\n' && *p != '\r'; p++) {
+        if (*p == '"') {
+            en_comillas = !en_comillas;
+        }
+        else if (*p == ',' && !en_comillas) {
+            if (columna == n) // terminó el campo buscado
+                break;
+
+            columna++;
+        }
+        else if (columna == n && j + 1 < tam) {
+            salida[j++] = *p;
+        }
+    }
+
+    salida[j] = '\0';
+}
+
+/* Envía exactamente `n` bytes. TCP es un flujo de bytes: send() puede
+ * aceptar solo una parte, así que se repite hasta completar el mensaje.
+ * Devuelve 1 si envió todo y -1 si hubo error. */
+static inline int enviar_todo(int fd, const void *buf, size_t n) {
+    size_t enviados = 0;
+
+    while (enviados < n) {
+        ssize_t r = send(fd, (const char *)buf + enviados, n - enviados, 0);
+
+        if (r == -1) {
+            if (errno == EINTR) /* una señal interrumpió la llamada: reintentar */
+                continue;
+
+            perror("send");
+            return -1;
+        }
+        if (r == 0) /* no debería ocurrir con SOCK_STREAM y n > 0 */
+            return -1;
+
+        enviados += (size_t)r;
+    }
+
+    return 1;
+}
+
+/* Recibe exactamente `n` bytes, porque recv() puede entregar menos de los
+ * pedidos. Devuelve 1 si completó el mensaje, 0 si el otro extremo cerró la
+ * conexión y -1 si hubo error. */
+static inline int recibir_todo(int fd, void *buf, size_t n) {
+    size_t recibidos = 0;
+
+    while (recibidos < n) {
+        ssize_t r = recv(fd, (char *)buf + recibidos, n - recibidos, 0);
+
+        if (r == 0) /* el par hizo close(): desconexión remota */
+            return 0;
+
+        if (r == -1) {
+            if (errno == EINTR) /* una señal interrumpió la llamada: reintentar */
+                continue;
+
+            perror("recv");
+            return -1;
+        }
+
+        recibidos += (size_t)r;
+    }
+
+    return 1;
+}
+
+#endif

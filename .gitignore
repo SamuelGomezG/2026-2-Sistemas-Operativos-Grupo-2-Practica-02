@@ -1,0 +1,9 @@
+# Dataset (537 MB): no se versiona; se usa un symlink o se pasa la ruta
+*.csv
+
+# Ejecutables
+servidor
+cliente
+
+# Trazas de observación
+*.log
