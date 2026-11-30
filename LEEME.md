@@ -445,7 +445,8 @@ no usan `errno`. Por eso se imprime con `strerror(rc)`.
 
 ## 8. Pruebas realizadas
 
-La prueba física en dos computadores **sigue pendiente** (sección 9.6).
+Las secciones 8.1 y 8.2 se ejecutaron en un solo equipo. La prueba entre dos
+computadores se documenta en la sección 9.6.
 
 ### 8.1 Con el código actual
 
@@ -467,7 +468,8 @@ dataset real). `valgrind` y `gdb` no estaban disponibles.
 | A11 | Cliente callado 100 s **con** red (espacio de red aislado, `unshare -rn`) | Siguió conectado; `ss -to` mostraba `timer:(keepalive,...)` |
 | A12 | Corte de red simulado en ese espacio (`ip link set lo down`) | El hilo terminó a los 35 s con `recv: Connection timed out`. La versión sin keepalive seguía con el hilo bloqueado a los 90 s |
 
-A11 y A12 simulan el corte sobre *loopback*; falta repetirlo entre dos equipos.
+A11 y A12 simulan el corte sobre *loopback*; entre dos equipos se probó en D6
+(sección 9.6).
 
 ### 8.2 Con el código actual y el dataset real
 
@@ -476,7 +478,7 @@ Ejecutadas en un solo equipo con el CSV de 536 871 155 bytes.
 | # | Prueba | Resultado |
 |---|---|---|
 | T1 | `make clean && make` (gcc 13.3.0) | `servidor` y `cliente` generados, sin advertencias; `-pthread` en el `Makefile` |
-| T2 | Conexión por IP de LAN | Cliente conectado a `192.168.10.50:5020` (interfaz real, no `127.0.0.1`); falta la prueba física en dos PCs |
+| T2 | Conexión por IP de LAN | Cliente conectado a `192.168.10.50:5020` (interfaz real, no `127.0.0.1`), en un solo equipo |
 | T3 | Consulta válida (entidad `7`) | 20 registros mostrados de 529 532 coincidencias |
 | T4 | Consulta sin coincidencias (`99999`) | `No se encontraron resultados.` |
 | T5 | Seis consultas en la misma conexión | Entidad `7`: 529 532; `99999`: 0; entidad `1`: 465 798; fecha `25/09/2026`: 120 423; municipio `11001`: 188 933; los tres criterios (`7`, `25/09/2026`, `11001`): 2 570. Un solo `ESTABLISHED` en el servidor y un solo hilo de atención |
@@ -892,33 +894,231 @@ físico.
 
 ### 9.6 Prueba en dos computadores
 
-En este equipo se validó la conexión usando la IP de la interfaz de LAN
-(`192.168.10.50`), que no es `127.0.0.1`. La prueba física en dos computadores
-debe completarse así:
+| | Cliente | Servidor |
+|---|---|---|
+| Equipo | laptop `pop-os` (Lenovo IdeaPad) | `pve`, máquina física (`systemd-detect-virt` = `none`) |
+| Sistema | Pop!_OS 24.04, x86-64 | Proxmox VE (Debian, glibc 2.41), x86-64 |
+| Programa | `./cliente`, compilado con `make` | `servidor`, ver abajo |
 
-1. En PC-A: `ip addr` o `hostname -I` para conocer su IP; `./servidor 5000`.
+- `pve` no tiene `make` y no se instaló nada en él. El servidor se compiló en la
+  laptop, desde el commit `d63adca`, con
+  `gcc -Wall -Wextra -O2 -static servidor.c -o servidor -pthread`. La suma
+  SHA-256 del binario y la del CSV coincidían en ambos equipos.
+- El servidor se ejecutó **sin privilegios**, como `nobody`
+  (`setpriv --reuid=nobody --regid=nogroup --clear-groups`).
+- Se lanzó dentro de `script`, que le da una terminal virtual: un binario
+  estático ignora `stdbuf`, y así el registro se escribe línea a línea.
+- Los varios clientes fueron **varios procesos en la misma laptop**, controlados
+  por un script. El cable lo desconectó una persona.
+- Al terminar se eliminaron de `pve` el binario, el CSV y los registros.
+
+**Ruta de red.** Ambos equipos están en la misma red doméstica, pero Tailscale
+estaba activo en la laptop y la conexión **no fue directa**: la laptop sale por
+`tailscale0` y `pve` ve como origen `192.168.10.105`, un tercer equipo de la red
+que actúa como enrutador de subred de Tailscale. El puerto de origen es el mismo
+en ambos extremos.
+
+En los bloques se redujeron espacios, se abreviaron las llamadas `clone3`, se
+omitieron cabeceras de memoria de `top` y una línea `TIME-WAIT` de la
+comprobación previa del puerto. El prefijo `pve$` o `laptop$` indica dónde se
+ejecutó cada comando; `$SP` es el PID del servidor.
+
+#### Resultados
+
+| # | Prueba | Resultado |
+|---|---|---|
+| D1 | Seis consultas en una conexión | Mismos totales que en local: `7`: 529 532; `99999`: 0; (`7`, `25/09/2026`, `11001`): 2 570; `1`: 465 798; fecha: 120 423; municipio: 188 933 |
+| D2 | Sockets en ambos equipos | `LISTEN` en `pve` y una conexión establecida vista desde cada extremo, con keepalive |
+| D3 | Tres clientes callados | `NLWP = 4` |
+| D4 | Tres consultas simultáneas y `strace -f -p` | Tres hilos en `R`, tres descriptores sobre el CSV, `VmRSS` por debajo de 1 MB. En la traza de una consulta a la entidad `7`: 131 072 lecturas de 4096 B, una de 243, una de 0 y 21 `sendto` |
+| D5 | `kill -9` inactivo y durante una búsqueda | En ambos el servidor registró `Cliente desconectado` (`recv() == 0`), liberó el hilo y siguió atendiendo. En local, el segundo caso dio `Broken pipe`: depende del momento |
+| D6 | Cable de la laptop desconectado con un cliente callado | `recv: Connection timed out` 33 s después de desconectar; el hilo terminó y el servidor siguió |
+| D7 | `SIGINT` al servidor con tres clientes | Tres cierres, «Servidor terminado.», código 0 y puerto libre |
+
+#### D2: la conexión vista desde ambos equipos
+
+```text
+laptop$ ip route get 192.168.10.100 | head -1
+192.168.10.100 dev tailscale0 table 52 src 100.69.237.24 uid 1000
+
+pve$ ss -tanpo '( sport = :5000 )'
+State  Recv-Q Send-Q  Local Address:Port   Peer Address:Port Process
+LISTEN 0   16   0.0.0.0:5000   0.0.0.0:*   users:(("servidor",pid=3171850,fd=3))
+ESTAB  0   0   192.168.10.100:5000 192.168.10.105:55034 users:(("servidor",pid=3171850,fd=5)) timer:(keepalive,26sec,0)
+
+laptop$ ss -tanpo '( dport = :5000 )'
+State   Recv-Q Send-Q Local Address:Port   Peer Address:PortProcess
+ESTAB   0   0   100.69.237.24:55034 192.168.10.100:5000 users:(("cliente",pid=137650,fd=3)) timer:(keepalive,26sec,0)
+```
+
+#### D3 y D4: hilos y descriptores
+
+```text
+pve$ ps -L -o pid,tid,user,stat,wchan:24,cmd -p $SP
+    PID     TID USER     STAT WCHAN                    CMD
+3171850 3171850 nobody   Ssl+ inet_csk_accept          ./servidor 5000 datos.csv
+3171850 3172198 nobody   Ssl+ wait_woken               ./servidor 5000 datos.csv
+3171850 3172200 nobody   Ssl+ wait_woken               ./servidor 5000 datos.csv
+3171850 3172201 nobody   Ssl+ wait_woken               ./servidor 5000 datos.csv
+
+pve$ pstree -p $SP
+servidor(3171850)-+-{servidor}(3172198)
+                  |-{servidor}(3172200)
+                  `-{servidor}(3172201)
+
+pve$ ss -tanpo '( sport = :5000 )'
+State  Recv-Q Send-Q  Local Address:Port   Peer Address:Port Process
+LISTEN 0   16   0.0.0.0:5000   0.0.0.0:*   users:(("servidor",pid=3171850,fd=3))
+ESTAB  0   0   192.168.10.100:5000 192.168.10.105:50412 users:(("servidor",pid=3171850,fd=6)) timer:(keepalive,27sec,0)
+ESTAB  0   0   192.168.10.100:5000 192.168.10.105:50402 users:(("servidor",pid=3171850,fd=4)) timer:(keepalive,26sec,0)
+ESTAB  0   0   192.168.10.100:5000 192.168.10.105:50406 users:(("servidor",pid=3171850,fd=5)) timer:(keepalive,26sec,0)
+```
+
+Durante tres consultas simultáneas:
+
+```text
+pve$ ps -L -o pid,tid,stat,pcpu,wchan:24 -p $SP; lsof -nP -a -p $SP -d 0-99; grep -E '^(Threads|VmRSS)' /proc/$SP/status
+    PID     TID STAT %CPU WCHAN
+3171850 3171850 Ssl+  0.0 inet_csk_accept
+3171850 3172198 Rsl+  4.7 -
+3171850 3172200 Rsl+  4.8 -
+3171850 3172201 Rsl+  4.9 -
+COMMAND      PID   USER FD   TYPE    DEVICE  SIZE/OFF    NODE NAME
+servidor 3171850 nobody  0u   CHR     136,0       0t0       3 /dev/pts/0
+servidor 3171850 nobody  1u   CHR     136,0       0t0       3 /dev/pts/0
+servidor 3171850 nobody  2u   CHR     136,0       0t0       3 /dev/pts/0
+servidor 3171850 nobody  3u  IPv4 186828090       0t0     TCP *:5000 (LISTEN)
+servidor 3171850 nobody  4u  IPv4 186826583       0t0     TCP 192.168.10.100:5000->192.168.10.105:50402 (ESTABLISHED)
+servidor 3171850 nobody  5u  IPv4 186834614       0t0     TCP 192.168.10.100:5000->192.168.10.105:50406 (ESTABLISHED)
+servidor 3171850 nobody  6u  IPv4 186834616       0t0     TCP 192.168.10.100:5000->192.168.10.105:50412 (ESTABLISHED)
+servidor 3171850 nobody  8r   REG     252,1 536871155 1974968 /var/tmp/so-practica2/datos.csv
+servidor 3171850 nobody  9r   REG     252,1 536871155 1974968 /var/tmp/so-practica2/datos.csv
+servidor 3171850 nobody 10r   REG     252,1 536871155 1974968 /var/tmp/so-practica2/datos.csv
+VmRSS:	     948 kB
+Threads:	4
+```
+
+```text
+pve$ top -H -b -d 0.2 -n 2 -p $SP | awk '/^top -/{i++} i==2'
+Threads:   4 total,   3 running,   1 sleeping,   0 stopped,   0 zombie
+    PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+3172200 nobody    20   0  222340    956    808 R  95.2   0.0   0:01.84 servidor
+3172201 nobody    20   0  222340    956    808 R  90.5   0.0   0:01.84 servidor
+3172198 nobody    20   0  222340    956    808 R  85.7   0.0   0:01.86 servidor
+3171850 nobody    20   0  222340    956    808 S   0.0   0.0   0:00.00 servidor
+```
+
+#### D6: corte de red
+
+Estado del cable anotado en la laptop (`carrier=0` es desconectado; estuvo así
+2 min 15 s). Los relojes de ambos equipos coincidían al segundo:
+
+```text
+21:15:21 carrier=1
+21:19:00 carrier=0
+21:21:15 carrier=1
+```
+
+Registro tomado cada segundo en `pve` con `ss -o` (líneas seleccionadas). El
+último número del temporizador cuenta las sondas **sin respuesta**:
+
+```text
+21:18:59 hilos=2 ESTAB 192.168.10.100:5000 192.168.10.105:46090 timer:(keepalive,18sec,0)
+21:19:00 hilos=2 ESTAB 192.168.10.100:5000 192.168.10.105:46090 timer:(keepalive,17sec,0)
+21:19:17 hilos=2 ESTAB 192.168.10.100:5000 192.168.10.105:46090 timer:(keepalive,139ms,0)
+21:19:18 hilos=2 ESTAB 192.168.10.100:5000 192.168.10.105:46090 timer:(keepalive,4.330sec,1)
+21:19:23 hilos=2 ESTAB 192.168.10.100:5000 192.168.10.105:46090 timer:(keepalive,4.366sec,2)
+21:19:28 hilos=2 ESTAB 192.168.10.100:5000 192.168.10.105:46090 timer:(keepalive,4.403sec,3)
+21:19:32 hilos=2 ESTAB 192.168.10.100:5000 192.168.10.105:46090 timer:(keepalive,335ms,3)
+21:19:33 hilos=1
+21:19:33 LOG: recv: Connection timed out
+21:19:33 LOG: Cliente (fd 4) desconectado por error de red.
+```
+
+Traza simultánea (`strace -f -tt`):
+
+```text
+3171850 21:15:15.317111 accept(3, NULL, NULL) = 4
+3171850 21:15:16.325140 clone3(…)
+3173696 21:15:16.325308 recvfrom(4,  <unfinished ...>
+3171850 21:15:16.325320 accept(3, NULL, NULL <unfinished ...>
+3173696 21:19:33.195382 <... recvfrom resumed>0x77c02ad62790, 52, 0, NULL, NULL) = -1 ETIMEDOUT (Connection timed out)
+3173696 21:19:33.195741 close(6)        = 0
+3173696 21:19:33.195823 close(4)        = 0
+3173696 21:19:33.195941 +++ exited with 0 +++
+```
+
+El cliente estaba callado, así que no había datos en vuelo. Tras el corte, tres
+sondas quedaron sin respuesta y `recv()` retornó `ETIMEDOUT` a las 21:19:33. El
+plazo de 45 s se cuenta desde la **última respuesta recibida**, anterior al
+corte, no desde que se desconecta el cable; por eso aquí pasaron 33 s. La
+detección funcionó también a través del equipo intermedio.
+
+El `close(6)` anterior al `close(4)` es de `perror()`: glibc duplica la salida de
+errores con `dup(2)`, escribe el mensaje y cierra la copia (comprobado con una
+traza local que incluye `dup`). El número 5 no estaba disponible, aunque no
+aparece en `/proc/<PID>/fd`: es coherente con que Linux reserva el descriptor
+siguiente mientras el `accept()` del hilo principal está esperando.
+
+#### D7: apagado con tres clientes conectados
+
+Registro del servidor:
+
+```text
+Cliente conectado (fd 5).
+Cliente conectado (fd 4).
+Cliente conectado (fd 6).
+Conexión cerrada por el apagado del servidor (fd 6).
+Conexión cerrada por el apagado del servidor (fd 4).
+Conexión cerrada por el apagado del servidor (fd 5).
+Servidor terminado.
+
+Script done on 2026-11-29 21:23:13-05:00 [COMMAND_EXIT_CODE="0"]
+```
+
+Traza:
+
+```text
+3171850 21:23:13.091646 <... accept resumed>) = ? ERESTARTSYS (To be restarted if SA_RESTART is set)
+3171850 21:23:13.091812 --- SIGINT {si_signo=SIGINT, si_code=SI_USER, si_pid=3184631, si_uid=0} ---
+3171850 21:23:13.091845 shutdown(3, SHUT_RDWR) = 0
+3171850 21:23:13.092155 close(3)        = 0
+3171850 21:23:13.092189 shutdown(6, SHUT_RDWR) = 0
+3184597 21:23:13.092251 <... recvfrom resumed>"", 52, 0, NULL, NULL) = 0
+3171850 21:23:13.092295 shutdown(4, SHUT_RDWR <unfinished ...>
+3184596 21:23:13.092334 <... recvfrom resumed>"", 52, 0, NULL, NULL) = 0
+3171850 21:23:13.092353 <... shutdown resumed>) = 0
+3171850 21:23:13.092372 shutdown(5, SHUT_RDWR) = 0
+3184595 21:23:13.092432 <... recvfrom resumed>"", 52, 0, NULL, NULL) = 0
+3184595 21:23:13.092497 close(5)        = 0
+3184596 21:23:13.092567 close(4)        = 0
+3184597 21:23:13.092618 close(6)        = 0
+3184595 21:23:13.092670 +++ exited with 0 +++
+3184596 21:23:13.092706 +++ exited with 0 +++
+3184597 21:23:13.092825 +++ exited with 0 +++
+3171850 21:23:13.092832 +++ exited with 0 +++
+```
+
+El manejador corta la escucha; el principal la cierra y hace `shutdown()` de
+cada cliente; cada `recvfrom` retorna 0, cada hilo cierra su descriptor y
+termina, y al final sale el proceso. En la laptop, el cliente que después
+intentó consultar mostró `El servidor terminó inesperadamente.` y salió con
+código 1.
+
+#### Cómo repetirla en la sustentación
+
+1. En PC-A: `hostname -I` para conocer su IP; `make` y `./servidor 5000`.
 2. En PC-B: `ping <IP-A>`; `./cliente <IP-A> 5000`.
-3. Verificar en PC-A: `ss -tanp | grep 5000` debe mostrar `LISTEN` en
-   `0.0.0.0:5000` y un `ESTABLISHED` con la IP de PC-B.
-4. Verificar en PC-B: `ss -tanp | grep 5000` debe mostrar el `ESTABLISHED`
-   hacia la IP de PC-A.
-5. Si no conecta: comprobar misma red, firewall y que el servidor esté
-   escuchando en `0.0.0.0`.
-6. Conectar dos o más clientes y mostrar los hilos con
-   `ps -L -p <PID-servidor>`.
-7. Hacer `kill -9` a un cliente y comprobar que el servidor sigue atendiendo.
-8. Con un cliente callado, cortar la red del PC-B (cable o Wi-Fi) durante más de
-   un minuto. En PC-A debe aparecer `recv: Connection timed out` (u otro error
-   de red) y desaparecer su hilo en menos de un minuto (el momento exacto
-   depende de cuándo se confirmó la última sonda antes del corte).
-9. Con clientes conectados, pulsar `Ctrl+C` en el servidor: debe registrar un
-   cierre por cliente y «Servidor terminado.».
+3. `ss -tanpo | grep 5000` en ambos. Anotar la IP de origen que ve PC-A.
+4. Conectar dos o más clientes y mostrar `ps -L -p <PID-servidor>`.
+5. `kill -9` a un cliente y comprobar que el servidor sigue atendiendo.
+6. Con un cliente callado, cortar la red de PC-B durante más de un minuto
+   (cable y Wi-Fi). En PC-A debe aparecer un error de red y desaparecer el hilo.
+7. `Ctrl+C` en el servidor: un cierre por cliente y «Servidor terminado.».
 
-Ambos computadores deben ser Linux x86-64 y compilar el **mismo commit**.
-
-No se incluyen salidas de esta prueba porque no se ejecutó en dos equipos
-físicos; las salidas de las secciones 9.1–9.4 sí son reales y corresponden a este
-equipo.
+Ambos computadores deben ser Linux x86-64 y usar el **mismo commit**. Si no
+conecta, revisar que estén en la misma red, el firewall y que el servidor
+escuche en `0.0.0.0`.
 
 ## 10. Uso de herramientas de IA
 
@@ -927,9 +1127,11 @@ el diseño, la escritura del código, las pruebas y la redacción de este
 documento. Después se usó otro (Claude Code), también de forma significativa:
 revisó la entrega, escribió los cambios de keepalive, apagado ordenado, señales
 y validación de entradas, ejecutó las pruebas de la sección 8, obtuvo las
-capturas de la sección 9 y actualizó la documentación. Cada integrante debe
-revisar, poder explicar y poder modificar todo el código; la sustentación es
-individual.
+capturas de la sección 9 y actualizó la documentación. La prueba en dos
+computadores también la condujo Claude Code (desplegó el servidor por SSH, lanzó
+los clientes y recogió la evidencia); un integrante eligió el servidor y
+desconectó el cable. Cada integrante debe revisar, poder explicar y poder
+modificar todo el código; la sustentación es individual.
 
 ## 11. Guía de estudio para la sustentación y el parcial
 
