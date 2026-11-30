@@ -661,7 +661,7 @@ Solo lo que **realmente** puede afectar la implementación o la demostración; e
 
 - **Puerto por defecto**: se propone `PUERTO_DEFAULT = 5000` (o cualquier puerto > 1024 libre), documentado y sobreescribible por argumento en ambos programas. Valor exacto a fijar al implementar.
 - **Carpeta/nombre del grupo e integrantes** [PDF §10]: `practica01/LEEME.md` tiene `_(completar)_` y no hay nombre de grupo en los archivos. Es información que **no puede deducirse del repositorio**; se deja como campo a rellenar en el `LEEME.md`. No se convierte en pregunta bloqueante.
-- **Prueba en dos computadores y capturas con el dataset real**: pendientes; ver las secciones 8 y 9 del `LEEME.md`.
+- **Prueba en dos computadores**: pendiente; ver la sección 9.6 del `LEEME.md`. Las capturas con el dataset real (un solo equipo) están en las secciones 8 y 9.
 - **IP real de los dos computadores y reglas de firewall**: se determinan el día de la prueba T2; el diseño ya usa `INADDR_ANY`, así que no requiere cambios de código.
 
 ---
@@ -682,6 +682,6 @@ Chequeo del diseño frente al encargo. Indica dónde se cubre cada punto; **no**
 | 8 | ¿Las decisiones están suficientemente justificadas para defenderlas? | **Sí.** Cada decisión clave lleva justificación **técnica** y **pedagógica** (§5.2, §6.1, §8.1, §8.3, §9.2); §10.2 fija dónde irán los comentarios qué+por-qué; §15 da respuestas de sustentación ligadas al código. |
 | 9 | ¿El plan contempla las pruebas que exige la sustentación? | **Sí.** §12 (T1–T12) cubre los 12 casos pedidos, con qué/cómo/esperado/requisito y separación **1M vs 2M**; incluye conexión remota, simultaneidad, desconexión abrupta, continuidad del servidor y observación. |
 | 10 | ¿El `LEEME.md` cubrirá requisitos formales y preparación para sustentación/parcial? | **Sí.** §14: 9 contenidos obligatorios + sección de estudio (sockets, hilos, conexiones/recursos, Linux/observación) + Q&A (§15) + declaración de IA. Los temas exigidos en el encargo §6 están todos enumerados en §14.1. |
-| 11 | ¿Hay limitaciones sin resolver? | Las declaradas en §16 (page cache, ABI homogénea, dependencia de Linux en el apagado, tiempo de detección) y las **pruebas pendientes**: dos computadores y capturas con el dataset real. |
+| 11 | ¿Hay limitaciones sin resolver? | Las declaradas en §16 (page cache, ABI homogénea, dependencia de Linux en el apagado, tiempo de detección) y la **prueba pendiente** en dos computadores. |
 
-**Conclusión**: el diseño coincide con el código actual. La entrega no está completa hasta realizar las pruebas pendientes.
+**Conclusión**: el diseño coincide con el código actual. La entrega no está completa hasta realizar la prueba en dos computadores.

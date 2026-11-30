@@ -469,226 +469,409 @@ dataset real). `valgrind` y `gdb` no estaban disponibles.
 
 A11 y A12 simulan el corte sobre *loopback*; falta repetirlo entre dos equipos.
 
-### 8.2 Con la versión anterior y el dataset real
+### 8.2 Con el código actual y el dataset real
 
-> **Pendiente de repetir.** Esta tabla se obtuvo antes de añadir keepalive,
-> apagado ordenado y validaciones. No describe necesariamente el código actual.
+Ejecutadas en un solo equipo con el CSV de 536 871 155 bytes.
 
 | # | Prueba | Resultado |
 |---|---|---|
-| T1 | `make clean && make` | `servidor` y `cliente` generados, sin advertencias; `-pthread` en el `Makefile` |
+| T1 | `make clean && make` (gcc 13.3.0) | `servidor` y `cliente` generados, sin advertencias; `-pthread` en el `Makefile` |
 | T2 | Conexión por IP de LAN | Cliente conectado a `192.168.10.50:5020` (interfaz real, no `127.0.0.1`); falta la prueba física en dos PCs |
 | T3 | Consulta válida (entidad `7`) | 20 registros mostrados de 529 532 coincidencias |
-| T4 | Consulta sin coincidencias (`99999`) | `No se encontraron resultados.`; solo llegó `FIN(total=0)` |
-| T5 | Tres consultas en la misma conexión | Tres respuestas correctas; un solo `ESTABLISHED` y un solo hilo de atención |
-| T6 | Tres clientes simultáneos | `NLWP = 4` (principal + 3); tres conexiones `ESTABLISHED` |
-| T7 | Cliente inactivo no bloquea | Otro cliente consultó con normalidad; el inactivo quedó en `recv()` |
-| T8 | Desconexión con `TERMINAR` | El hilo desapareció (`NLWP` volvió a 1); el servidor siguió |
-| T9 | `kill -9` a un cliente | El servidor siguió vivo; `NLWP` volvió a 1; un cliente nuevo fue atendido |
+| T4 | Consulta sin coincidencias (`99999`) | `No se encontraron resultados.` |
+| T5 | Seis consultas en la misma conexión | Entidad `7`: 529 532; `99999`: 0; entidad `1`: 465 798; fecha `25/09/2026`: 120 423; municipio `11001`: 188 933; los tres criterios (`7`, `25/09/2026`, `11001`): 2 570. Un solo `ESTABLISHED` en el servidor y un solo hilo de atención |
+| T6 | Tres consultas simultáneas (entidad `7`) | Las tres reportaron 529 532 coincidencias; `NLWP = 4` |
+| T7 | Cliente inactivo no bloquea | Otro cliente consultó con normalidad |
+| T8 | Desconexión con `TERMINAR` | El hilo desapareció; el servidor siguió |
+| T9 | `kill -9` a un cliente inactivo | `Cliente desconectado`; el hilo terminó |
+| T9b | `kill -9` durante una búsqueda con resultados | `send: Broken pipe`; el hilo terminó y un cliente nuevo fue atendido |
 | T10 | Reconexión tras desconexión | Nueva conexión aceptada y consulta respondida |
-| T11 | 20 ciclos conectar → consultar → terminar | fds = 4 y hilos = 1 al inicio y al final; `VmRSS` ≈ 1,8 MB |
-| T12 | Observación con herramientas | `ps`, `ps -L`, `ss`, `lsof`, `/proc` y `strace` (sección 9) |
-| T13 | `Ctrl+C` con un cliente conectado pero inactivo | `NLWP = 2` antes de la señal; el servidor salió de inmediato con `rc = 0` y registró «Servidor terminado.». Es la regresión del orden de bloqueo de señales de la sección 6: sin él, `accept()` no recibiría `EINTR` y el servidor quedaría esperando al siguiente cliente |
+| T11 | 20 ciclos conectar → consultar → terminar | 20 correctos; 4 descriptores y 1 hilo antes y después; `VmRSS` 1992 kB antes y después |
+| T12 | Observación con herramientas | `ps`, `pstree`, `top`, `ss`, `lsof`, `/proc`, `strace` e `ipcs` (sección 9) |
+| T13 | `Ctrl+C` (`SIGINT`) con un cliente inactivo | Código 0; «Conexión cerrada por el apagado del servidor» y «Servidor terminado.» |
 
 También se comprobó:
 
 - Cliente sin servidor: `El servidor no está en ejecución.` y código 1.
-- CSV inexistente al arrancar: el servidor no arranca.
-- CSV borrado después de arrancar: el cliente recibe `ERROR` y puede seguir
-  consultando; la conexión no se cierra.
+- CSV inexistente al arrancar: el servidor no arranca (código 1).
+- Ruta del CSV eliminada después de arrancar (con un enlace temporal; el dataset
+  no se tocó): el cliente recibe `ERROR`; al restaurar el enlace, la **misma
+  conexión** vuelve a consultar.
 - Host por nombre: `./cliente localhost 5033` funciona.
 - Puerto inválido (`0`): se rechaza con mensaje.
 
 ## 9. Observaciones con herramientas de Linux
 
-Las salidas siguientes son reales. Los PID y TID cambian en cada ejecución.
+Salidas reales, obtenidas con el código actual y el dataset real en un solo
+equipo. Los PID, TID, puertos efímeros y direcciones cambian en cada ejecución.
+Las capturas se lanzaron desde un script, con la salida redirigida a archivos.
+Para facilitar la lectura se abreviaron las rutas largas (`…`), se redujeron
+espacios en blanco de `ss`, se cortaron líneas largas de `strace`, se omitieron
+las líneas de traza anteriores al primer `accept` (en el cliente, al
+`socket(AF_INET, …)`) y las cabeceras de memoria de `top`, y se resumen las
+llamadas repetidas donde se indica.
 
-> **Pendiente antes de entregar: repetir las capturas con el código actual y el
-> dataset real.** Corresponden a una versión anterior. Con la actual habrá
-> diferencias, por ejemplo llamadas `setsockopt` tras cada `accept`, temporizadores
-> de keepalive en `ss -to` y un `shutdown` al pulsar `Ctrl+C`. Además, el filtro
-> `clone,accept4` de la tercera traza de 9.2 no incluye `accept` ni `clone3`,
-> que son las llamadas que muestran las otras dos. Para las nuevas trazas usar:
->
-> ```sh
-> strace -f -o traza.log \
->   -e trace=accept,accept4,clone,clone3,recvfrom,sendto,openat,read,close,shutdown,setsockopt \
->   ./servidor 5000
-> ss -tanpo     # -o muestra los temporizadores
-> ```
-
-En la columna `STAT` de `ps`, `S` es dormido, `<` indica prioridad alta (valor
-*nice* negativo, heredado de la terminal desde la que se lanzó) y `l`,
-multihilo.
+En la columna `STAT` de `ps`, `S` es dormido y `R`, ejecutándose o listo; `<`
+indica prioridad alta (aquí *nice* -3, heredado del proceso que lanzó el
+servidor) y `l`, multihilo.
 
 ### 9.1 Bloqueos diferenciados: `accept()` y `recv()`
 
 Con el servidor ocioso, `accept()` duerme al hilo principal:
 
 ```text
-$ ps -o pid,ppid,stat,wchan:24,nlwp,rss,cmd -p 127139
+$ ps -o pid,ppid,stat,wchan:24,nlwp,rss,cmd -p 136508
     PID    PPID STAT WCHAN                    NLWP   RSS CMD
- 127139  127136 S<   inet_csk_accept             1  1680 ./servidor 5025 datos.csv
+ 136508  136409 S<   inet_csk_accept             1  1712 ./servidor 5025 datos.csv
 
-$ grep -E 'State|Threads|VmRSS' /proc/127139/status
-State:  S (sleeping)
-VmRSS:      1680 kB
-Threads:    1
+$ ps -L -o pid,tid,stat,wchan:24,cmd -p 136508
+    PID     TID STAT WCHAN                    CMD
+ 136508  136508 S<   inet_csk_accept          ./servidor 5025 datos.csv
+
+$ ps -o ni= -p 136508
+ -3
+
+$ grep -E '^(State|Threads|VmRSS)' /proc/136508/status
+State:	S (sleeping)
+VmRSS:	    1712 kB
+Threads:	1
 ```
 
 Con un cliente conectado pero sin enviar nada, aparece un hilo más. El principal
-sigue en `accept()` y el hilo de atención está bloqueado esperando datos:
+sigue en `accept()` (`inet_csk_accept`) y el de atención está bloqueado
+esperando datos (`wait_woken`):
 
 ```text
-$ ps -o pid,ppid,stat,wchan:24,nlwp,rss,cmd -p 127139
+$ ps -o pid,ppid,stat,wchan:24,nlwp,rss,cmd -p 136508
     PID    PPID STAT WCHAN                    NLWP   RSS CMD
- 127139  127136 S<l  inet_csk_accept             2  1696 ./servidor 5025 datos.csv
+ 136508  136409 S<l  inet_csk_accept             2  1728 ./servidor 5025 datos.csv
 
-$ ps -L -o pid,tid,stat,wchan:24,cmd -p 127139
+$ ps -L -o pid,tid,stat,wchan:24,cmd -p 136508
     PID     TID STAT WCHAN                    CMD
- 127139  127139 S<l  inet_csk_accept          ./servidor 5025 datos.csv
- 127139  127148 S<l  wait_woken               ./servidor 5025 datos.csv
+ 136508  136508 S<l  inet_csk_accept          ./servidor 5025 datos.csv
+ 136508  136519 S<l  wait_woken               ./servidor 5025 datos.csv
 
-$ for t in /proc/127139/task/*; do echo "$(basename $t): $(cat $t/wchan)"; done
-127139: inet_csk_accept
-127148: wait_woken
+$ for t in /proc/136508/task/*; do echo "$(basename $t): $(cat $t/wchan)"; done
+136508: inet_csk_accept
+136519: wait_woken
+
+$ grep -E '^(State|Threads|VmRSS)' /proc/136508/status
+State:	S (sleeping)
+VmRSS:	    1728 kB
+Threads:	2
+
+$ pstree -p 136508
+servidor(136508)---{servidor}(136519)
+
+$ top -H -b -n 1 -p 136508
+Threads:   2 total,   0 running,   2 sleeping,   0 stopped,   0 zombie
+    PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+ 136508 gguio     17  -3   10920   1728   1592 S   0.0   0.0   0:00.00 servidor
+ 136519 gguio     17  -3   10920   1728   1592 S   0.0   0.0   0:00.00 servidor
 ```
 
-`S` significa dormido; `l` indica que el proceso es multihilo. Ninguno de los
-dos hilos consume CPU: están bloqueados en el kernel. El cliente inactivo no
-impide que otro cliente consulte ni que el principal acepte conexiones.
+Los dos hilos están dormidos y `top` les asigna 0 % de CPU.
 
-### 9.2 `strace`: un hilo por conexión y el CSV leído desde disco
-
-Traza de una conexión que solo envía `TERMINAR` (se filtraron las llamadas):
+Del lado del **cliente**, el proceso tiene un solo hilo. En esta captura está
+bloqueado leyendo su entrada, que era una tubería (`anon_pipe_read`); desde una
+terminal interactiva el `wchan` sería otro. Su descriptor 3 es el socket:
 
 ```text
-$ strace -f -o obs_conn.log -e trace=clone3,accept,recvfrom,sendto,close ./servidor 5027 datos.csv
-127530 accept(3, NULL, NULL)            = 4
-127530 clone3({flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|..., ...}, 88) = 127534
-127530 accept(3, NULL, NULL <unfinished ...>
-127534 recvfrom(4, "\1\0\0\0...", 52, 0, NULL, NULL) = 52
-127534 close(4)                         = 0
-127534 +++ exited with 0 +++
+$ ps -o pid,ppid,stat,wchan:24,nlwp,cmd -p 136518
+    PID    PPID STAT WCHAN                    NLWP CMD
+ 136518  136409 S<   anon_pipe_read              1 ./cliente 127.0.0.1 5025
+
+$ ls -l /proc/136518/fd
+total 0
+lr-x------ 1 gguio gguio 64 Nov 29 21:02 0 -> pipe:[436783]
+l-wx------ 1 gguio gguio 64 Nov 29 21:02 1 -> …/cli_34.log
+l-wx------ 1 gguio gguio 64 Nov 29 21:02 2 -> …/cli_34.log
+lrwx------ 1 gguio gguio 64 Nov 29 21:02 3 -> socket:[448531]
 ```
 
-Se ve `accept()` devolviendo el descriptor 4, `clone3` creando el hilo 127534
-(`clone3` es la llamada que usa glibc para `pthread_create`), el `recvfrom` de la
-solicitud y el `close` del descriptor. Mientras el hilo atiende, el principal
-queda de nuevo bloqueado en `accept()`.
+### 9.2 `strace`: llamadas al sistema del servidor y del cliente
 
-Traza de una consulta a la entidad `7` (se filtraron `openat`, `close`, `sendto`
-y `recvfrom`; las lecturas se resumen aparte):
+Las trazas del servidor se obtuvieron así (cambiando el puerto y el archivo):
+
+```sh
+strace -f -o obs_conn.log -e trace=accept,accept4,clone,clone3,recvfrom,sendto,openat,read,close,shutdown,setsockopt \
+  ./servidor 5027 datos.csv
+```
+
+**Conexión que solo envía `TERMINAR`, seguida de `Ctrl+C`:**
 
 ```text
-$ strace -f -o obs_send.log -e trace=clone3,accept,recvfrom,sendto,openat,close ./servidor 5032 datos.csv
-127631 accept(3, NULL, NULL)            = 4
-127631 clone3({...})                    = 127637
-127637 recvfrom(4, "\0\0\0\0007\0\0\0...", 52, 0, NULL, NULL) = 52
-127637 openat(AT_FDCWD, "datos.csv", O_RDONLY) = 6
-127637 close(6)                         = 0
-127637 sendto(4, "\0\0\0\0...\"1\",\"BC-ESTABLEC"..., 528, 0, NULL, 0) = 528
-... 20 mensajes REGISTRO ...
-127637 sendto(4, "\1\0\0\0...|\24\10\0...", 528, 0, NULL, 0) = 528   <- FIN
-127637 recvfrom(4, "\1\0\0\0...", 52, 0, NULL, NULL) = 52             <- TERMINAR
-127637 close(4)                         = 0
+136583 accept(3, NULL, NULL)            = 4
+136583 setsockopt(4, SOL_SOCKET, SO_KEEPALIVE, [1], 4) = 0
+136583 setsockopt(4, SOL_TCP, TCP_KEEPIDLE, [30], 4) = 0
+136583 setsockopt(4, SOL_TCP, TCP_KEEPINTVL, [5], 4) = 0
+136583 setsockopt(4, SOL_TCP, TCP_KEEPCNT, [3], 4) = 0
+136583 setsockopt(4, SOL_TCP, TCP_USER_TIMEOUT, [45000], 4) = 0
+136583 clone3({flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|…}, …) = 136587
+136583 accept(3, NULL, NULL <unfinished ...>
+136587 recvfrom(4, "\1\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"..., 52, 0, NULL, NULL) = 52
+136587 close(4)                         = 0
+136587 +++ exited with 0 +++
+136583 <... accept resumed>)            = ? ERESTARTSYS (To be restarted if SA_RESTART is set)
+136583 --- SIGINT {si_signo=SIGINT, si_code=SI_USER, si_pid=136409, si_uid=1000} ---
+136583 shutdown(3, SHUT_RDWR)           = 0
+136583 close(3)                         = 0
+136583 +++ exited with 0 +++
 ```
 
-Se contaron **21 `sendto`**: 20 `REGISTRO` + 1 `FIN`. El total de coincidencias
-fue 529 532, pero solo se envían los primeros 20.
+Se ve `accept()` devolviendo el descriptor 4, las cinco opciones de keepalive,
+`clone3` creando el hilo (la llamada que usa glibc aquí para `pthread_create`),
+el `recvfrom` de la solicitud y el `close` del descriptor. Al llegar `SIGINT`, el
+manejador hace `shutdown(3)` sobre la escucha y el principal la cierra.
+`ERESTARTSYS` es un código interno del kernel que `strace` deja ver: como el
+manejador se instaló sin `SA_RESTART`, `accept()` no se reinicia y al programa
+le llega `EINTR`.
 
-La traza completa de lecturas, con el mismo tipo de consulta, muestra el archivo
-abierto con `openat` y leído por bloques de 4 KiB:
+**Consulta a la entidad `7` y `TERMINAR`:**
 
 ```text
-$ strace -f -o obs_strace.log -e trace=clone,accept4,recvfrom,sendto,openat,read,close,futex ./servidor 5026 datos.csv
-127197 openat(AT_FDCWD, "datos.csv", O_RDONLY) = 6
-127197 read(6, "\"Tipo_Entidad\",\"Nombre_Tipo_Enti"..., 4096) = 4096
-... (131 074 llamadas read; 131 072 devuelven 4096 B) ...
-127197 read(6, "ino\",\"No aplica\",\"Consumo\",\"Sin "..., 4096) = 243
-127197 read(6, "", 4096)                = 0
-127197 close(6)                         = 0
-127197 sendto(4, "\1\0\0\0...", 528, 0, NULL, 0) = 528
-127197 recvfrom(4, "\1\0\0\0...", 52, 0, NULL, NULL) = 52
-127197 close(4)                         = 0
+136592 accept(3, NULL, NULL)            = 4
+136592 setsockopt(4, SOL_SOCKET, SO_KEEPALIVE, [1], 4) = 0
+136592 setsockopt(4, SOL_TCP, TCP_KEEPIDLE, [30], 4) = 0
+136592 setsockopt(4, SOL_TCP, TCP_KEEPINTVL, [5], 4) = 0
+136592 setsockopt(4, SOL_TCP, TCP_KEEPCNT, [3], 4) = 0
+136592 setsockopt(4, SOL_TCP, TCP_USER_TIMEOUT, [45000], 4) = 0
+136592 clone3({flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|…}, …) = 136596
+136592 accept(3, NULL, NULL <unfinished ...>
+136596 recvfrom(4, "\0\0\0\0007\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"..., 52, 0, NULL, NULL) = 52
+136596 openat(AT_FDCWD, "datos.csv", O_RDONLY) = 6
+136596 read(6, "\"Tipo_Entidad\",\"Nombre_Tipo_Enti"..., 4096) = 4096
+…  (131 072 llamadas read devuelven 4096 B)
+136596 read(6, "ino\",\"No aplica\",\"Consumo\",\"Sin "..., 4096) = 243
+136596 read(6, "", 4096)                = 0
+136596 close(6)                         = 0
+136596 sendto(4, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\"1\",\"BC-ESTABLEC"..., 528, 0, NULL, 0) = 528
+…  (19 REGISTRO más)
+136596 sendto(4, "\1\0\0\0\0\0\0\0|\24\10\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"..., 528, 0, NULL, 0) = 528   <- FIN
+136596 recvfrom(4, "\1\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"..., 52, 0, NULL, NULL) = 52
+136596 close(4)                         = 0
+136596 +++ exited with 0 +++
+136592 <... accept resumed>)            = ? ERESTARTSYS (To be restarted if SA_RESTART is set)
+136592 --- SIGINT {si_signo=SIGINT, si_code=SI_USER, si_pid=136409, si_uid=1000} ---
+136592 shutdown(3, SHUT_RDWR)           = 0
+136592 close(3)                         = 0
+136592 +++ exited with 0 +++
 ```
 
-El número de llamadas coincide con el tamaño del archivo:
-`536 871 155 = 131 072 × 4096 + 243`. Hay 131 072 lecturas completas, una de
-243 bytes y una final que devuelve 0. El proceso no tiene el CSV en su memoria:
-solo una línea y el buffer de `stdio`.
+Hay **21 `sendto`** de 528 B: 20 `REGISTRO` y 1 `FIN`. El total fue 529 532, pero
+solo se envían los primeros 20. Las lecturas coinciden con el tamaño del
+archivo: `536 871 155 = 131 072 × 4096 + 243`, más una lectura final que
+devuelve 0. El programa recorre el archivo en bloques de 4 KiB.
+
+**Apagado con un cliente conectado y callado (`Ctrl+C`):**
+
+```text
+136663 accept(3, NULL, NULL)            = 4
+136663 setsockopt(4, SOL_SOCKET, SO_KEEPALIVE, [1], 4) = 0
+136663 setsockopt(4, SOL_TCP, TCP_KEEPIDLE, [30], 4) = 0
+136663 setsockopt(4, SOL_TCP, TCP_KEEPINTVL, [5], 4) = 0
+136663 setsockopt(4, SOL_TCP, TCP_KEEPCNT, [3], 4) = 0
+136663 setsockopt(4, SOL_TCP, TCP_USER_TIMEOUT, [45000], 4) = 0
+136663 clone3({flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|…}, …) = 136667
+136663 accept(3, NULL, NULL <unfinished ...>
+136667 recvfrom(4,  <unfinished ...>
+136663 <... accept resumed>)            = ? ERESTARTSYS (To be restarted if SA_RESTART is set)
+136663 --- SIGINT {si_signo=SIGINT, si_code=SI_USER, si_pid=136658, si_uid=1000} ---
+136663 shutdown(3, SHUT_RDWR)           = 0
+136663 close(3)                         = 0
+136663 shutdown(4, SHUT_RDWR)           = 0
+136667 <... recvfrom resumed>"", 52, 0, NULL, NULL) = 0
+136667 close(4)                         = 0
+136667 +++ exited with 0 +++
+136663 +++ exited with 0 +++
+```
+
+En orden: el manejador corta la escucha (`shutdown(3)`); el principal la cierra y
+hace `shutdown(4)` sobre el cliente; el `recvfrom` pendiente del otro hilo
+retorna 0; ese hilo hace `close(4)` y termina; por último sale el proceso. La
+espera en la variable de condición no aparece porque `futex` no está en el
+filtro.
+
+**Cliente** (una consulta sin resultados y `TERMINAR`):
+
+```sh
+strace -o obs_cliente.log -e trace=socket,connect,setsockopt,sendto,recvfrom,close \
+  ./cliente 127.0.0.1 5030
+```
+
+```text
+socket(AF_INET, SOCK_STREAM, IPPROTO_TCP) = 3
+connect(3, {sa_family=AF_INET, sin_port=htons(5030), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+setsockopt(3, SOL_SOCKET, SO_KEEPALIVE, [1], 4) = 0
+setsockopt(3, SOL_TCP, TCP_KEEPIDLE, [30], 4) = 0
+setsockopt(3, SOL_TCP, TCP_KEEPINTVL, [5], 4) = 0
+setsockopt(3, SOL_TCP, TCP_KEEPCNT, [3], 4) = 0
+setsockopt(3, SOL_TCP, TCP_USER_TIMEOUT, [45000], 4) = 0
+sendto(3, "\0\0\0\099999\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"..., 52, 0, NULL, 0) = 52
+recvfrom(3, "\1\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"..., 528, 0, NULL, NULL) = 528
+sendto(3, "\1\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"..., 52, 0, NULL, 0) = 52
+close(3)                                = 0
++++ exited with 0 +++
+```
+
+El cliente no llama a `bind()`: pasa de `socket()` a `connect()`. Envía 52 B,
+recibe un único mensaje de 528 B (`FIN`, `tipo = 1`) y envía `TERMINAR`.
 
 ### 9.3 Conexiones y recursos
+
+Cliente conectado por la IP de LAN:
+
+```text
+$ ss -tanp | grep ':5020'
+LISTEN   0   16   0.0.0.0:5020   0.0.0.0:*   users:(("servidor",pid=136410,fd=3))
+ESTAB   0   0   192.168.10.50:5020   192.168.10.50:37202 users:(("servidor",pid=136410,fd=4))
+ESTAB   0   0   192.168.10.50:37202   192.168.10.50:5020  users:(("cliente",pid=136412,fd=3))
+```
+
+Descriptores del servidor con un cliente callado:
+
+```text
+$ ls -l /proc/136508/fd
+total 0
+lrwx------ 1 gguio gguio 64 Nov 29 21:02 0 -> socket:[437677]
+l-wx------ 1 gguio gguio 64 Nov 29 21:02 1 -> …/srv_5025.log
+l-wx------ 1 gguio gguio 64 Nov 29 21:02 2 -> …/srv_5025.log
+lrwx------ 1 gguio gguio 64 Nov 29 21:02 3 -> socket:[436781]
+lrwx------ 1 gguio gguio 64 Nov 29 21:02 4 -> socket:[436782]
+
+$ lsof -nP -a -p 136508 -d 0-99
+COMMAND     PID  USER   FD   TYPE             DEVICE SIZE/OFF    NODE NAME
+servidor 136508 gguio    0u  unix 0x0000000000000000      0t0  437677 type=STREAM (CONNECTED)
+servidor 136508 gguio    1w   REG              259,5      112 6170041 …/srv_5025.log
+servidor 136508 gguio    2w   REG              259,5      112 6170041 …/srv_5025.log
+servidor 136508 gguio    3u  IPv4             436781      0t0     TCP *:5025 (LISTEN)
+servidor 136508 gguio    4u  IPv4             436782      0t0     TCP 127.0.0.1:5025->127.0.0.1:47964 (ESTABLISHED)
+
+$ ss -tanpo | grep ':5025'
+LISTEN   0   16   0.0.0.0:5025   0.0.0.0:*   users:(("servidor",pid=136508,fd=3))
+ESTAB   0   0   127.0.0.1:5025   127.0.0.1:47964 users:(("servidor",pid=136508,fd=4)) timer:(keepalive,27sec,0)
+ESTAB   0   0   127.0.0.1:47964   127.0.0.1:5025  users:(("cliente",pid=136518,fd=3)) timer:(keepalive,27sec,0)
+```
+
+El 3 es el socket de escucha y el 4 el del cliente. Los descriptores 0 a 2 son la
+entrada y las salidas que dio el script (en una terminal serían `/dev/pts/N`). El
+CSV no está abierto mientras el hilo espera. `timer:(keepalive,…)` muestra el
+temporizador de keepalive en ambos extremos.
 
 Tres clientes conectados a la vez:
 
 ```text
-$ ps -o nlwp= -p 127055
-4
+$ ps -o nlwp= -p 136554
+   4
 
-$ ps -L -o pid,tid,stat,wchan:24,cmd -p 127055
+$ ps -L -o pid,tid,stat,wchan:24,cmd -p 136554
     PID     TID STAT WCHAN                    CMD
- 127055  127055 S<l  inet_csk_accept          ./servidor 5024 datos.csv
- 127055  127061 S<l  wait_woken               ./servidor 5024 datos.csv
- 127055  127062 S<l  wait_woken               ./servidor 5024 datos.csv
- 127055  127063 S<l  wait_woken               ./servidor 5024 datos.csv
+ 136554  136554 S<l  inet_csk_accept          ./servidor 5024 datos.csv
+ 136554  136559 S<l  wait_woken               ./servidor 5024 datos.csv
+ 136554  136560 S<l  wait_woken               ./servidor 5024 datos.csv
+ 136554  136561 S<l  wait_woken               ./servidor 5024 datos.csv
 
-$ ss -tanp | grep 5024
-LISTEN   0   16   0.0.0.0:5024       0.0.0.0:*      users:(("servidor",pid=127055,fd=3))
-ESTAB    0    0   127.0.0.1:5024     127.0.0.1:53352 users:(("servidor",pid=127055,fd=4))
-ESTAB    0    0   127.0.0.1:53354    127.0.0.1:5024  users:(("cliente",pid=127057,fd=3))
-ESTAB    0    0   127.0.0.1:5024     127.0.0.1:53354 users:(("servidor",pid=127055,fd=6))
-ESTAB    0    0   127.0.0.1:53356    127.0.0.1:5024  users:(("cliente",pid=127058,fd=3))
-ESTAB    0    0   127.0.0.1:5024     127.0.0.1:53356 users:(("servidor",pid=127055,fd=5))
+$ ss -tanpo | grep ':5024'
+LISTEN   0   16   0.0.0.0:5024   0.0.0.0:*   users:(("servidor",pid=136554,fd=3))
+ESTAB   0   0   127.0.0.1:5024   127.0.0.1:52662 users:(("servidor",pid=136554,fd=6)) timer:(keepalive,28sec,0)
+ESTAB   0   0   127.0.0.1:5024   127.0.0.1:52658 users:(("servidor",pid=136554,fd=5)) timer:(keepalive,28sec,0)
+ESTAB   0   0   127.0.0.1:5024   127.0.0.1:52650 users:(("servidor",pid=136554,fd=4)) timer:(keepalive,28sec,0)
+ESTAB   0   0   127.0.0.1:52650   127.0.0.1:5024  users:(("cliente",pid=136556,fd=3)) timer:(keepalive,28sec,0)
+ESTAB   0   0   127.0.0.1:52658   127.0.0.1:5024  users:(("cliente",pid=136557,fd=3)) timer:(keepalive,28sec,0)
+ESTAB   0   0   127.0.0.1:52662   127.0.0.1:5024  users:(("cliente",pid=136558,fd=3)) timer:(keepalive,28sec,0)
 ```
 
 `NLWP = 1 + 3`: un hilo principal y uno por cliente. El socket de escucha sigue
-en `LISTEN` y hay un `ESTABLISHED` por conexión.
+en `LISTEN` y hay una conexión por cliente (cada una aparece desde sus dos
+extremos).
 
-Descriptores con un cliente inactivo (`lsof`):
+Durante tres consultas simultáneas:
 
 ```text
-$ lsof -nP -p 127139
-COMMAND     PID  USER   FD   TYPE DEVICE SIZE/OFF    NODE NAME
-servidor 127139 gguio    3u  IPv4 233223      0t0     TCP *:5025 (LISTEN)
-servidor 127139 gguio    4u  IPv4 233224      0t0     TCP 127.0.0.1:5025->127.0.0.1:46220 (ESTABLISHED)
+$ ps -L -o pid,tid,stat,pcpu,wchan:24 -p 136554
+    PID     TID STAT %CPU WCHAN
+ 136554  136554 S<l   0.0 inet_csk_accept
+ 136554  136559 R<l  23.3 -
+ 136554  136560 R<l  23.5 -
+ 136554  136561 R<l  22.8 -
+
+$ lsof -nP -a -p 136554 -d 0-99
+COMMAND     PID  USER   FD   TYPE             DEVICE  SIZE/OFF    NODE NAME
+servidor 136554 gguio    0u  unix 0x0000000000000000       0t0  437677 type=STREAM (CONNECTED)
+servidor 136554 gguio    1w   REG              259,5       317 6170043 …/srv_5024.log
+servidor 136554 gguio    2w   REG              259,5       317 6170043 …/srv_5024.log
+servidor 136554 gguio    3u  IPv4             432924       0t0     TCP *:5024 (LISTEN)
+servidor 136554 gguio    4u  IPv4             432925       0t0     TCP 127.0.0.1:5024->127.0.0.1:52650 (ESTABLISHED)
+servidor 136554 gguio    5u  IPv4             432926       0t0     TCP 127.0.0.1:5024->127.0.0.1:52658 (ESTABLISHED)
+servidor 136554 gguio    6u  IPv4             432927       0t0     TCP 127.0.0.1:5024->127.0.0.1:52662 (ESTABLISHED)
+servidor 136554 gguio    8r   REG              259,5 536871155 6833257 …/practica01/Tasas_…_part_000.csv
+servidor 136554 gguio    9r   REG              259,5 536871155 6833257 …/practica01/Tasas_…_part_000.csv
+servidor 136554 gguio   10r   REG              259,5 536871155 6833257 …/practica01/Tasas_…_part_000.csv
+
+$ grep -E '^(Threads|VmRSS)' /proc/136554/status
+VmRSS:	    1792 kB
+Threads:	4
 ```
 
-El CSV no aparece en `lsof` cuando el hilo está esperando; solo se abre durante
-`buscar()` y se cierra al terminar la consulta. En la traza de `strace` se ve
-ese intervalo: `openat(...datos.csv...) = 6`, lecturas y `close(6)`.
+```text
+$ top -H -b -d 0.3 -n 2 -p 136554 | awk '/^top -/{i++} i==2'
+Threads:   4 total,   3 running,   1 sleeping,   0 stopped,   0 zombie
+    PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+ 136559 gguio     17  -3  223920   1804   1588 R  99.9   0.0   0:01.43 servidor
+ 136560 gguio     17  -3  223920   1804   1588 R  99.9   0.0   0:01.43 servidor
+ 136561 gguio     17  -3  223920   1804   1588 R  99.9   0.0   0:01.43 servidor
+ 136554 gguio     17  -3  223920   1804   1588 S   0.0   0.0   0:00.00 servidor
+```
+
+Los tres hilos de atención están en `R` y el principal sigue en `accept()`.
+`lsof` muestra **tres descriptores distintos (8, 9 y 10) sobre el mismo CSV**,
+uno por cada `fopen()`. La memoria residente se mantiene en torno a 1,8 MB
+frente a un archivo de 512 MiB. El `%CPU` de `ps` es un promedio de la vida del
+hilo; `top` muestra el uso reciente. `VIRT` es mucho mayor que `RES` porque
+cuenta espacio de direcciones reservado, no memoria residente.
 
 Veinte ciclos de conectar, consultar y terminar:
 
 ```text
 inicio: fds=4 hilos=1
+$ grep -E 'VmRSS|VmHWM' /proc/136410/status
+VmHWM:	    1992 kB
+VmRSS:	    1992 kB
 ciclos ok=20
-fin:    fds=4 hilos=1
-VmRSS:  1832 kB
+fin: fds=4 hilos=1
+$ grep -E 'VmRSS|VmHWM' /proc/136410/status
+VmHWM:	    1992 kB
+VmRSS:	    1992 kB
+rc servidor: 0
 ```
 
-Los descriptores y los hilos vuelven al valor inicial. Las conexiones que
-aparecen en `TIME-WAIT` durante unos segundos son estado del kernel, no
-descriptores del proceso.
+Los descriptores y los hilos vuelven al valor inicial y `VmRSS` no crece.
 
 ### 9.4 `ipcs` no aplica
 
+Con un servidor y un cliente activos:
+
 ```text
 $ ipcs -a
+
 ------ Message Queues --------
-key  msqid  owner  perms  used-bytes  messages
+key        msqid      owner      perms      used-bytes   messages
 
 ------ Shared Memory Segments --------
-key  shmid  owner  perms  bytes  nattch  status
+key        shmid      owner      perms      bytes      nattch     status
 
 ------ Semaphore Arrays --------
-key  semid  owner  perms  nsems
+key        semid      owner      perms      nsems
+
+$ ipcs -m -p
+
+------ Shared Memory Creator/Last-op PIDs --------
+shmid      owner      cpid       lpid
 ```
 
-La práctica 2 usa sockets TCP y `pthread`; no hay memoria compartida, FIFO ni
-semáforos System V. Por eso `ipcs` no muestra objetos del programa. Se incluye
-para dejar constancia de que no se está reutilizando el mecanismo de la
-práctica 1.
+La práctica 2 usa sockets TCP y `pthread`; no hay memoria compartida, colas ni
+semáforos System V, y por eso `ipcs` no muestra objetos. Los sockets se observan
+con `ss`, `lsof` y `/proc`.
 
 ### 9.5 Page cache: matiz importante
 
@@ -726,14 +909,15 @@ debe completarse así:
 7. Hacer `kill -9` a un cliente y comprobar que el servidor sigue atendiendo.
 8. Con un cliente callado, cortar la red del PC-B (cable o Wi-Fi) durante más de
    un minuto. En PC-A debe aparecer `recv: Connection timed out` (u otro error
-   de red) y desaparecer su hilo, tras unos 45 s.
+   de red) y desaparecer su hilo en menos de un minuto (el momento exacto
+   depende de cuándo se confirmó la última sonda antes del corte).
 9. Con clientes conectados, pulsar `Ctrl+C` en el servidor: debe registrar un
    cierre por cliente y «Servidor terminado.».
 
 Ambos computadores deben ser Linux x86-64 y compilar el **mismo commit**.
 
 No se incluyen salidas de esta prueba porque no se ejecutó en dos equipos
-físicos; las salidas de la sección 9.1–9.3 sí son reales y corresponden a este
+físicos; las salidas de las secciones 9.1–9.4 sí son reales y corresponden a este
 equipo.
 
 ## 10. Uso de herramientas de IA
@@ -742,9 +926,10 @@ Se utilizó un asistente de IA (opencode) de forma significativa como apoyo para
 el diseño, la escritura del código, las pruebas y la redacción de este
 documento. Después se usó otro (Claude Code), también de forma significativa:
 revisó la entrega, escribió los cambios de keepalive, apagado ordenado, señales
-y validación de entradas, ejecutó las pruebas de la sección 8.1 y actualizó la
-documentación. Cada integrante debe revisar, poder explicar y poder modificar
-todo el código; la sustentación es individual.
+y validación de entradas, ejecutó las pruebas de la sección 8, obtuvo las
+capturas de la sección 9 y actualizó la documentación. Cada integrante debe
+revisar, poder explicar y poder modificar todo el código; la sustentación es
+individual.
 
 ## 11. Guía de estudio para la sustentación y el parcial
 
