@@ -134,7 +134,11 @@ static inline int buscar(const char *ruta, const struct solicitud *sol,
         res->total++;
     }
 
-    if (ferror(archivo))
+    /* getline() devuelve -1 al llegar al final, pero también si falla (error
+     * de lectura o falta de memoria, que no siempre activa ferror()). Si el
+     * recorrido no se interrumpió y no se llegó al final, el resultado está
+     * incompleto y no se debe presentar como bueno */
+    if (!terminar && !feof(archivo))
         estado = -1;
 
     free(linea);

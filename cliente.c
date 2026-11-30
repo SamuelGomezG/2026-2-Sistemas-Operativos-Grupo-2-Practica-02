@@ -81,15 +81,21 @@ int main(int argc, char *argv[]) {
     if (argc > 1) {
         host = argv[1];
     } else {
-        leer_texto("Servidor (IP o nombre): ", host_buf, sizeof host_buf);
-        host = host_buf;
+        if (leer_texto("Servidor (IP o nombre): ", host_buf, sizeof host_buf) == 0) {
+            fprintf(stderr, "Nombre de servidor demasiado largo; páselo como argumento.\n");
+            return 1;
+        }
+        host = host_buf; /* vacío si se acabó la entrada: se rechaza abajo */
     }
 
     if (argc > 2) {
         puerto = argv[2];
     } else {
-        leer_texto("Puerto: ", puerto_buf, sizeof puerto_buf);
-        puerto = puerto_buf;
+        if (leer_texto("Puerto: ", puerto_buf, sizeof puerto_buf) == 0) {
+            fprintf(stderr, "Puerto inválido: es demasiado largo.\n");
+            return 1;
+        }
+        puerto = puerto_buf; /* vacío si se acabó la entrada: se rechaza abajo */
     }
 
     if (host[0] == '\0') {

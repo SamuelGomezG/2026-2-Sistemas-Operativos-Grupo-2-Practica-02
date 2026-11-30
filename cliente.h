@@ -11,18 +11,36 @@
 
 #include "comun.h"
 
-/* Muestra un mensaje y lee una línea del teclado sin el salto de línea */
-static inline void leer_texto(const char *mensaje, char *destino, size_t tam)
+/* Muestra un mensaje y lee una línea del teclado sin el salto de línea.
+ * Devuelve 1 si la copió entera en `destino`, 0 si no cabe (no se trunca en
+ * silencio) y -1 si se acabó la entrada (Ctrl+D). Con 0 y -1, `destino`
+ * queda vacío. */
+static inline int leer_texto(const char *mensaje, char *destino, size_t tam)
 {
     char buf[64];
+    int sobrante = 0;
 
+    destino[0] = '\0';
     printf("%s", mensaje);
     fflush(stdout);
     if (fgets(buf, sizeof buf, stdin) == NULL)
-        buf[0] = '\0';
+        return -1;
+
+    /* Sin '\n', puede quedar resto de la línea: se consume ahora para que no
+     * se tome como respuesta a la pregunta siguiente */
+    if (strchr(buf, '\n') == NULL) {
+        int c;
+
+        while ((c = getchar()) != '\n' && c != EOF)
+            sobrante = 1;
+    }
 
     buf[strcspn(buf, "\r\n")] = '\0';
+    if (sobrante || strlen(buf) >= tam)
+        return 0;
+
     snprintf(destino, tam, "%s", buf);
+    return 1;
 }
 
 /* Muestra el menú hasta que el usuario elija una opción válida y devuelve
@@ -41,24 +59,42 @@ static inline int leer_tipo(void)
 
         /* Se revisa primero el fin de entrada: una "1" sin salto de línea
          * final también deja la entrada en EOF y debe terminar */
-        if (opcion[0] == '2' || feof(stdin))
+        if (strcmp(opcion, "2") == 0 || feof(stdin))
             return TERMINAR;
 
-        if (opcion[0] == '1')
+        /* Se compara la línea completa: "25" o "1abc" no son opciones */
+        if (strcmp(opcion, "1") == 0)
             return CONSULTA;
 
         printf("Opción inválida.\n");
     }
 }
 
+/* Pide UN criterio y repite la pregunta mientras no quepa en el campo.
+ * Devuelve 1, o -1 si se acabó la entrada. */
+static inline int pedir_criterio(const char *mensaje, char *destino)
+{
+    int r;
+
+    while ((r = leer_texto(mensaje, destino, MAX_CAMPO)) == 0)
+        printf("Demasiado largo (máximo %d bytes).\n", MAX_CAMPO - 1);
+
+    return r;
+}
+
 /* Pide los criterios de búsqueda y los guarda en `sol`.
- * Un criterio vacío significa "cualquiera". */
-static inline void leer_criterios(struct solicitud *sol)
+ * Un criterio vacío significa "cualquiera". Devuelve 1, o -1 si se acabó la
+ * entrada antes de completarlos. */
+static inline int leer_criterios(struct solicitud *sol)
 {
     printf("Deje un criterio vacío para no filtrar por él.\n");
-    leer_texto("Código de entidad (ej. 7 = Bancolombia): ", sol->entidad, MAX_CAMPO);
-    leer_texto("Fecha de corte (dd/mm/aaaa): ", sol->fecha, MAX_CAMPO);
-    leer_texto("Código de municipio (ej. 11001 = Bogotá): ", sol->municipio, MAX_CAMPO);
+
+    if (pedir_criterio("Código de entidad (ej. 7 = Bancolombia): ", sol->entidad) == -1 ||
+        pedir_criterio("Fecha de corte (dd/mm/aaaa): ", sol->fecha) == -1 ||
+        pedir_criterio("Código de municipio (ej. 11001 = Bogotá): ", sol->municipio) == -1)
+        return -1;
+
+    return 1;
 }
 
 /* Devuelve una solicitud COMPLETA y lista para enviar. Se inicializa a cero
@@ -69,8 +105,11 @@ static inline struct solicitud leer_solicitud(void)
     struct solicitud sol = { 0 };
 
     sol.tipo = leer_tipo();
-    if (sol.tipo == CONSULTA)
-        leer_criterios(&sol);
+
+    /* Un Ctrl+D a mitad de los criterios significa salir: enviar la consulta
+     * a medias filtraría menos de lo que el usuario quería */
+    if (sol.tipo == CONSULTA && leer_criterios(&sol) == -1)
+        sol = (struct solicitud){ .tipo = TERMINAR };
 
     return sol;
 }
@@ -125,8 +164,10 @@ static inline int recibir_respuesta(int fd)
 
     /* El fin de la respuesta es el mensaje FIN (o ERROR), nunca el cierre
      * de la conexión: por eso se sigue usando el mismo socket. */
-    while ((r = recibir_todo(fd, &resp, sizeof resp)) == 1 && resp.tipo == REGISTRO)
+    while ((r = recibir_todo(fd, &resp, sizeof resp)) == 1 && resp.tipo == REGISTRO) {
+        resp.linea[MAX_LINEA - 1] = '\0'; /* llega por la red: se asegura el fin */
         imprimir_registro(++mostrados, resp.linea);
+    }
 
     if (r != 1) {
         fprintf(stderr, "El servidor terminó inesperadamente.\n");

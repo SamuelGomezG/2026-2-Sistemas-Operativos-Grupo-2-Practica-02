@@ -105,6 +105,19 @@ static void *atender_cliente(void *arg) {
             break;
         }
 
+        /* Lo que llega por la red no es de fiar, aunque venga en una struct:
+         * un tipo desconocido rompe el protocolo y se cierra la conexión... */
+        if (sol.tipo != CONSULTA) {
+            fprintf(stderr, "Solicitud inválida: tipo %d (fd %d).\n", sol.tipo, fd);
+            break;
+        }
+
+        /* ...y nada garantiza que los textos terminen en '\0'. Sin esto,
+         * printf() podría seguir leyendo más allá del campo y de la struct */
+        sol.entidad[MAX_CAMPO - 1] = '\0';
+        sol.fecha[MAX_CAMPO - 1] = '\0';
+        sol.municipio[MAX_CAMPO - 1] = '\0';
+
         printf("Consulta: entidad='%s' fecha='%s' municipio='%s'\n",
                sol.entidad, sol.fecha, sol.municipio);
 
@@ -247,7 +260,17 @@ int main(int argc, char *argv[]) {
             if (errno == EINTR || errno == ECONNABORTED)
                 continue;
 
+            /* Sin descriptores o sin memoria, la conexión sigue en la cola y
+             * accept() volvería a fallar de inmediato: se espera un momento
+             * para no llenar la pantalla de errores ni gastar CPU. sleep()
+             * puede perder el errno, por eso se informa antes. */
+            int sin_recursos = errno == EMFILE || errno == ENFILE ||
+                               errno == ENOBUFS || errno == ENOMEM;
+
             perror("accept");
+            if (sin_recursos)
+                sleep(1); /* una señal la interrumpe antes de tiempo */
+
             continue; /* un error de una conexión no detiene el servidor */
         }
 
