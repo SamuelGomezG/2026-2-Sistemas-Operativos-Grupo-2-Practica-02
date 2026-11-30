@@ -117,6 +117,11 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    /* Si el servidor pierde la red mientras se espera una respuesta, el
+     * cliente tampoco debe quedarse en recv() para siempre */
+    if (activar_keepalive(fd) == -1)
+        perror("setsockopt (keepalive)");
+
     printf("Conectado a %s:%s.\n", host, puerto);
 
     while (1) {

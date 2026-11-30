@@ -7,6 +7,8 @@
 #define COMUN_H
 
 #include <errno.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +25,12 @@
 #define MAX_LINEA 512     /* la línea más larga del CSV mide 456 bytes */
 #define MAX_RESULTADOS 20 /* registros que se devuelven por consulta */
 #define MAX_CAMPO 16      /* tamaño de cada criterio de búsqueda */
+
+/* Detección de un par que perdió la conectividad (ver activar_keepalive) */
+#define KEEPALIVE_ESPERA 30       /* s de silencio antes de la primera sonda */
+#define KEEPALIVE_INTERVALO 5     /* s entre sondas sin respuesta */
+#define KEEPALIVE_SONDAS 3        /* sondas sin respuesta antes de rendirse */
+#define TIMEOUT_SIN_ACK_MS 45000  /* ms máximos sin confirmación: 30 + 3 * 5 s */
 
 /* Columnas del CSV usadas como criterios de búsqueda (empiezan en 0) */
 #define COL_ENTIDAD 2
@@ -156,6 +164,32 @@ static inline int enviar_todo(int fd, const void *buf, size_t n) {
 static inline void cerrar(int fd) {
     if (close(fd) == -1)
         perror("close");
+}
+
+/* Si el otro computador pierde la red (cable, Wi-Fi, apagón) no llega ningún
+ * FIN ni RST: un recv() sin nada más configurado esperaría indefinidamente.
+ * Con keepalive el KERNEL sondea una conexión silenciosa y, si nadie
+ * responde, la da por muerta: recv() retorna -1 (normalmente ETIMEDOUT).
+ * Un par vivo pero callado NO se desconecta, porque su kernel contesta las
+ * sondas sin que el programa haga nada; por eso no se usa SO_RCVTIMEO.
+ * TCP_USER_TIMEOUT cubre el otro caso, datos enviados que nunca se confirman.
+ * También cortaría a un par vivo que dejara datos nuestros atascados más de
+ * ese tiempo. Devuelve 0, o -1 si alguna opción no se pudo activar. */
+static inline int activar_keepalive(int fd) {
+    int activar = 1;
+    int espera = KEEPALIVE_ESPERA;
+    int intervalo = KEEPALIVE_INTERVALO;
+    int sondas = KEEPALIVE_SONDAS;
+    unsigned int sin_ack = TIMEOUT_SIN_ACK_MS;
+
+    if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &activar, sizeof activar) == -1 ||
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &espera, sizeof espera) == -1 ||
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intervalo, sizeof intervalo) == -1 ||
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &sondas, sizeof sondas) == -1 ||
+        setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &sin_ack, sizeof sin_ack) == -1)
+        return -1;
+
+    return 0;
 }
 
 /* Recibe exactamente `n` bytes, porque recv() puede entregar menos de los

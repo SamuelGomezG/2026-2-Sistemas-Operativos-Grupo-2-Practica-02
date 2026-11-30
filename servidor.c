@@ -188,6 +188,12 @@ int main(int argc, char *argv[]) {
 
         printf("Cliente conectado (fd %d).\n", fd_cliente);
 
+        /* Sin esto, un cliente que pierde la red dejaría su hilo en recv()
+         * para siempre. Si falla se atiende igual: solo se pierde la
+         * detección de ese caso. */
+        if (activar_keepalive(fd_cliente) == -1)
+            perror("setsockopt (keepalive)");
+
         struct datos_cliente *datos = malloc(sizeof *datos);
         if (datos == NULL) {
             perror("malloc");
