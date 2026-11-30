@@ -5,29 +5,50 @@
 #ifndef SERVIDOR_H
 #define SERVIDOR_H
 
+#include <errno.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 
 #include "comun.h"
 
-/* La pone en 1 el manejador de señales para pedir una salida ordenada */
-static volatile sig_atomic_t terminar = 0;
+/* La pone en 1 el manejador de señales para pedir una salida ordenada. La
+ * escribe el manejador (en el hilo principal) y la leen los hilos de atención:
+ * `volatile sig_atomic_t` solo sirve entre un manejador y el hilo que
+ * interrumpe, así que se usa un atómico de C11, que además se puede tocar
+ * desde un manejador cuando no usa cerrojos internos. */
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "atomic_int debe ser lock-free");
+static atomic_int terminar = 0;
 
+/* Socket de escucha que el manejador debe cortar, o -1 si no hay ninguno */
+static atomic_int escucha_senal = -1;
+
+/* Con solo marcar la bandera quedaría una carrera: si la señal llegara entre
+ * `while (!terminar)` y accept(), este se dormiría sin enterarse. shutdown()
+ * (permitida en un manejador) la elimina: en Linux, aplicada a un socket de
+ * escucha, hace fallar tanto el accept() en curso como cualquiera posterior.
+ * Se conserva errno porque el manejador puede interrumpir otra llamada. */
 static void manejar_senal(int senal) {
     (void)senal;
+    int errno_previo = errno;
+    int fd = escucha_senal;
+
     terminar = 1;
+    if (fd != -1)
+        shutdown(fd, SHUT_RDWR); /* aquí no se puede informar un fallo */
+
+    errno = errno_previo;
 }
 
-/* SIGINT (Ctrl+C) y SIGTERM solo marcan la bandera, para que el hilo
- * principal cierre el socket de escucha y salga. No se usa SA_RESTART: así
- * el accept() del principal, que es el único que espera conexiones, retorna
- * con EINTR y el ciclo puede revisar `terminar`. Los hilos de atención NO
- * deben recibir estas señales: nacen con SIGINT/SIGTERM bloqueadas porque la
- * máscara se hereda en pthread_create() (ver servidor.c). Si un recv() ajeno
- * recibiera el Ctrl+C, el accept() no despertaría y el servidor parecería
- * colgado hasta el siguiente cliente.
+/* SIGINT (Ctrl+C) y SIGTERM piden una salida ordenada. No se usa SA_RESTART:
+ * así el accept() del principal, que es el único que espera conexiones, no se
+ * reinicia y el ciclo puede revisar `terminar`. Los hilos de atención NO
+ * reciben estas señales: nacen con SIGINT/SIGTERM bloqueadas porque la
+ * máscara se hereda en pthread_create() (ver servidor.c). Así el manejador
+ * corre siempre en el hilo principal y nunca interrumpe el recv() de otro.
  * SIGPIPE se ignora para que enviar a un cliente que ya cerró devuelva el
  * error EPIPE en vez de matar al proceso servidor. */
 static inline int instalar_senales(void) {

@@ -25,7 +25,64 @@
 struct datos_cliente {
     int fd;
     const char *ruta;
+    struct datos_cliente *sig; /* siguiente en la lista de clientes activos */
 };
+
+/* Lista de clientes activos. Solo existe para el apagado: permite cortar sus
+ * sockets y esperar a que cada hilo libere lo suyo. La modifican el hilo
+ * principal y los de atención, así que el mutex la protege. La condición
+ * avisa al principal cuando queda vacía; hace el papel de la espera que, con
+ * hilos desvinculados, no se puede hacer con pthread_join().
+ * Con un mutex estático por defecto bien usado, lock, unlock, signal y wait
+ * no tienen errores posibles, por eso no se revisa su retorno. */
+static struct datos_cliente *clientes = NULL;
+static pthread_mutex_t mutex_clientes = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t sin_clientes = PTHREAD_COND_INITIALIZER;
+
+static void registrar_cliente(struct datos_cliente *datos) {
+    pthread_mutex_lock(&mutex_clientes);
+    datos->sig = clientes;
+    clientes = datos;
+    pthread_mutex_unlock(&mutex_clientes);
+}
+
+/* Saca al cliente de la lista, cierra su socket y libera sus datos. El close()
+ * va DENTRO del mutex: si fuera fuera, el apagado podría hacer shutdown()
+ * sobre un número de descriptor ya cerrado y reutilizado para otra cosa. */
+static void retirar_cliente(struct datos_cliente *datos) {
+    pthread_mutex_lock(&mutex_clientes);
+
+    struct datos_cliente **p = &clientes;
+    while (*p != datos)
+        p = &(*p)->sig;
+    *p = datos->sig;
+
+    cerrar(datos->fd);
+    free(datos);
+
+    if (clientes == NULL)
+        pthread_cond_signal(&sin_clientes);
+
+    pthread_mutex_unlock(&mutex_clientes);
+}
+
+/* shutdown() despierta al hilo que esté bloqueado en recv() o send() (close()
+ * no lo garantiza) sin liberar el descriptor, que sigue siendo del hilo. */
+static void cortar_clientes_y_esperar(void) {
+    pthread_mutex_lock(&mutex_clientes);
+
+    for (struct datos_cliente *c = clientes; c != NULL; c = c->sig) {
+        if (shutdown(c->fd, SHUT_RDWR) == -1 && errno != ENOTCONN)
+            perror("shutdown");
+    }
+
+    /* pthread_cond_wait() suelta el mutex mientras duerme, para que los
+     * hilos puedan retirarse. Va en un while porque puede despertar sin aviso */
+    while (clientes != NULL)
+        pthread_cond_wait(&sin_clientes, &mutex_clientes);
+
+    pthread_mutex_unlock(&mutex_clientes);
+}
 
 /* Atiende todas las consultas de una conexión hasta TERMINAR, EOF o error.
  * El descriptor y los datos son propiedad de este hilo: al salir los libera.
@@ -66,17 +123,19 @@ static void *atender_cliente(void *arg) {
         }
     }
 
-    if (r == 0) /* desconexión remota: el cliente hizo close() */
+    /* `terminar` se revisa primero: el shutdown() del apagado también hace
+     * que recv() devuelva 0, y no fue el cliente quien cerró */
+    if (terminar)
+        printf("Conexión cerrada por el apagado del servidor (fd %d).\n", fd);
+    else if (r == 0) /* desconexión remota: el cliente hizo close() */
         printf("Cliente desconectado (fd %d).\n", fd);
-    else if (r == -1 && !terminar) /* recibir_todo() ya diagnosticó el error */
+    else if (r == -1) /* recibir_todo() ya diagnosticó el error */
         printf("Cliente (fd %d) desconectado por error de red.\n", fd);
 
     /* Salida ÚNICA de la conexión: este hilo es el dueño del descriptor y
-     * del argumento reservado con malloc. El principal pudo hacer detach
-     * precisamente porque ya no necesita ninguno de los dos; por eso los
-     * libera aquí y no en main. Los tres tipos de desconexión convergen aquí. */
-    cerrar(fd);
-    free(datos);
+     * del argumento reservado con malloc, y libera ambos con
+     * retirar_cliente(). Los tres tipos de desconexión convergen aquí. */
+    retirar_cliente(datos);
     return NULL;
 }
 
@@ -169,9 +228,12 @@ int main(int argc, char *argv[]) {
            getpid(), puerto, ruta);
     printf("Esperando clientes...\n");
 
-    /* Cada EINTR de accept() vuelve aquí: la bandera `terminar` la puso el
-     * manejador de SIGINT/SIGTERM, así que el servidor sale de forma ordenada
-     * en vez de seguir esperando conexiones. */
+    /* Desde aquí una señal también corta el socket de escucha. Si llegó antes
+     * de esta línea, `terminar` ya vale 1 y no se entra al ciclo. */
+    escucha_senal = fd_escucha;
+
+    /* SIGINT/SIGTERM ponen `terminar` y hacen fallar accept(), así que el
+     * servidor sale de forma ordenada en vez de seguir esperando. */
     while (!terminar) {
         /* accept() se bloquea hasta que llegue una conexión y devuelve un
          * descriptor NUEVO para hablar con ese cliente; fd_escucha sigue
@@ -179,6 +241,9 @@ int main(int argc, char *argv[]) {
         int fd_cliente = accept(fd_escucha, NULL, NULL);
 
         if (fd_cliente == -1) {
+            if (terminar) /* lo provocó el apagado: no es un error */
+                break;
+
             if (errno == EINTR || errno == ECONNABORTED)
                 continue;
 
@@ -222,28 +287,33 @@ int main(int argc, char *argv[]) {
             continue;
         }
 
+        /* Se registra ANTES de crear el hilo: si fuera después, el hilo podría
+         * terminar e intentar retirarse sin estar todavía en la lista */
+        registrar_cliente(datos);
+
         rc = pthread_create(&hilo, NULL, atender_cliente, datos);
         rc_desbloqueo = pthread_sigmask(SIG_UNBLOCK, &senales, NULL);
 
         if (rc != 0) { /* pthread_create devuelve el código, no usa errno */
             fprintf(stderr, "pthread_create: %s\n", strerror(rc));
-            cerrar(fd_cliente);
-            free(datos);
+            retirar_cliente(datos);
         }
         if (rc_desbloqueo != 0) {
             /* Sin el desbloqueo el principal ya no recibiría Ctrl+C: se
              * considera fatal y se sale ordenadamente del ciclo. */
             fprintf(stderr, "pthread_sigmask(SIG_UNBLOCK): %s\n", strerror(rc_desbloqueo));
+            terminar = 1;
             break;
         }
         if (rc != 0)
             continue;
 
-        /* detach: el kernel libera pila y estado al terminar el hilo, y el
-         * principal no necesita guardar pthread_t ni hacer join. Hacer join
-         * aquí bloquearía accept() y un cliente lento frenaría a los demás.
-         * Si detach llegara a fallar, el hilo quedaría joinable y el kernel
-         * reclamaría sus recursos al salir el proceso; con un pthread_t
+        /* detach: al terminar el hilo, la biblioteca de hilos (NPTL, parte de
+         * glibc) recupera sola su pila y sus estructuras (puede guardar la
+         * pila para reutilizarla), y el principal no necesita guardar
+         * pthread_t ni hacer join. Hacer join aquí bloquearía accept() y un
+         * cliente lento frenaría a los demás. Si detach llegara a fallar, esos
+         * recursos solo se recuperarían al salir el proceso; con un pthread_t
          * válido no ocurre. */
         rc = pthread_detach(hilo);
         if (rc != 0)
@@ -254,7 +324,12 @@ int main(int argc, char *argv[]) {
      * aquí ya no se aceptarán conexiones nuevas y el servidor termina; el
      * cierre de cada fd_cliente, en cambio, solo cerró una conversación y por
      * eso NUNCA detuvo al servidor. */
+    escucha_senal = -1; /* ANTES de close(): un segundo Ctrl+C no debe tocar
+                         * un número de descriptor ya reutilizado */
     cerrar(fd_escucha);
+
+    /* Salir de main mataría a los hilos sin que cerraran ni liberaran nada */
+    cortar_clientes_y_esperar();
     printf("Servidor terminado.\n");
     return 0;
 }
